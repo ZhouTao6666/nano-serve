@@ -180,11 +180,25 @@ class ModelRunner:
         return input_ids, positions
 
     def prepare_sample(self, seqs: list[Sequence]):
-        temperatures = []
-        for seq in seqs:
-            temperatures.append(seq.temperature)
-        temperatures = torch.tensor(temperatures, dtype=torch.float32, pin_memory=True).cuda(non_blocking=True)
-        return temperatures
+        temperature_values = [
+            seq.temperature
+            for seq in seqs
+        ]
+
+        if all(t == 0 for t in temperature_values):
+            sampling_mode = "greedy"
+        elif all(t > 0 for t in temperature_values):
+            sampling_mode = "random"
+        else:
+            sampling_mode = "mixed"
+
+        temperatures = torch.tensor(
+            temperature_values,
+            dtype=torch.float32,
+            pin_memory=True,
+        ).cuda(non_blocking=True)
+
+        return temperatures, sampling_mode
 
     @torch.inference_mode()
     def run_model(self, input_ids: torch.Tensor, positions: torch.Tensor, is_prefill: bool):
@@ -207,9 +221,28 @@ class ModelRunner:
 
     def run(self, seqs: list[Sequence], is_prefill: bool) -> list[int]:
         input_ids, positions = self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)
-        temperatures = self.prepare_sample(seqs) if self.rank == 0 else None
-        logits = self.run_model(input_ids, positions, is_prefill)
-        token_ids = self.sampler(logits, temperatures).tolist() if self.rank == 0 else None
+        if self.rank == 0:
+            temperatures, sampling_mode = (
+                self.prepare_sample(seqs)
+            )
+        else:
+            temperatures = None
+            sampling_mode = None
+
+        logits = self.run_model(
+            input_ids,
+            positions,
+            is_prefill,
+        )
+
+        if self.rank == 0:
+            token_ids = self.sampler(
+                logits,
+                temperatures,
+                sampling_mode,
+            ).tolist()
+        else:
+            token_ids = None
         reset_context()
         return token_ids
 
