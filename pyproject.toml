@@ -27,6 +27,7 @@ where = ["."]
 include = ["nanovllm*"]
 
 [tool.pytest.ini_options]
+asyncio_mode = "auto"
 markers = [
     "integration: tests that load a model and require CUDA",
 ]

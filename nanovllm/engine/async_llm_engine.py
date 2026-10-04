@@ -1,0 +1,455 @@
+import asyncio
+from dataclasses import dataclass, field
+from queue import Empty, Queue
+from threading import Thread
+from typing import Any
+
+from nanovllm.engine.llm_engine import LLMEngine
+from nanovllm.sampling_params import SamplingParams
+
+
+@dataclass(frozen=True)
+class RequestOutput:
+    request_id: int
+    token_id: int | None
+    text: str
+    full_text: str
+    finished: bool
+    finish_reason: str | None = None
+    error: str | None = None
+
+
+@dataclass
+class _StreamState:
+    loop: asyncio.AbstractEventLoop
+    output_queue: asyncio.Queue
+    token_ids: list[int] = field(default_factory=list)
+    text: str = ""
+
+
+@dataclass(frozen=True)
+class _SubmitCommand:
+    prompt: str | list[int]
+    sampling_params: SamplingParams
+    loop: asyncio.AbstractEventLoop
+    output_queue: asyncio.Queue
+    result_future: asyncio.Future
+
+
+@dataclass(frozen=True)
+class _AbortCommand:
+    request_id: int
+    loop: asyncio.AbstractEventLoop
+    result_future: asyncio.Future
+
+
+@dataclass(frozen=True)
+class _MetricsCommand:
+    loop: asyncio.AbstractEventLoop
+    result_future: asyncio.Future
+
+
+@dataclass(frozen=True)
+class _ShutdownCommand:
+    loop: asyncio.AbstractEventLoop
+    result_future: asyncio.Future
+
+class AsyncLLMEngine:
+
+    def __init__(self, model: str, **engine_kwargs):
+        self.model = model
+        self.engine_kwargs = engine_kwargs
+
+        self._commands: Queue = Queue()
+        self._thread: Thread | None = None
+        self._started = False
+        self._output_queues: dict[int, asyncio.Queue] = {}
+
+    @property
+    def is_running(self) -> bool:
+        return (
+            self._started
+            and self._thread is not None
+            and self._thread.is_alive()
+        )
+
+    async def start(self):
+        if self._started:
+            return
+
+        loop = asyncio.get_running_loop()
+        ready_future = loop.create_future()
+
+        self._thread = Thread(
+            target=self._engine_loop,
+            args=(loop, ready_future),
+            name="nanovllm-engine",
+            daemon=False,
+        )
+        self._thread.start()
+
+        await ready_future
+        self._started = True
+
+    async def add_request(
+        self,
+        prompt: str | list[int],
+        sampling_params: SamplingParams,
+    ) -> int:
+        if not self.is_running:
+            raise RuntimeError("AsyncLLMEngine is not running")
+
+        loop = asyncio.get_running_loop()
+        result_future = loop.create_future()
+        output_queue = asyncio.Queue()
+
+        self._commands.put(
+            _SubmitCommand(
+                prompt=prompt,
+                sampling_params=sampling_params,
+                loop=loop,
+                output_queue=output_queue,
+                result_future=result_future,
+            )
+        )
+
+        request_id = await result_future
+        self._output_queues[request_id] = output_queue
+        return request_id
+
+    async def stream(self, request_id: int):
+        output_queue = self._output_queues.get(request_id)
+
+        if output_queue is None:
+            raise KeyError(f"Unknown request: {request_id}")
+
+        completed = False
+
+        try:
+            while True:
+                output = await output_queue.get()
+                yield output
+
+                if output.finished:
+                    completed = True
+                    break
+        finally:
+            self._output_queues.pop(request_id, None)
+
+            if not completed and self.is_running:
+                await self.abort_request(request_id)
+        
+    async def abort_request(self, request_id: int) -> bool:
+        if not self.is_running:
+            return False
+
+        loop = asyncio.get_running_loop()
+        result_future = loop.create_future()
+
+        self._commands.put(
+            _AbortCommand(
+                request_id=request_id,
+                loop=loop,
+                result_future=result_future,
+            )
+        )
+
+        return await result_future
+
+
+    async def get_metrics(self) -> dict[str, int]:
+        if not self.is_running:
+            return {
+                "waiting_requests": 0,
+                "running_requests": 0,
+                "used_kv_blocks": 0,
+                "free_kv_blocks": 0,
+            }
+
+        loop = asyncio.get_running_loop()
+        result_future = loop.create_future()
+
+        self._commands.put(
+            _MetricsCommand(
+                loop=loop,
+                result_future=result_future,
+            )
+        )
+
+        return await result_future
+
+
+    async def close(self):
+        if not self.is_running:
+            return
+
+        loop = asyncio.get_running_loop()
+        result_future = loop.create_future()
+
+        self._commands.put(
+            _ShutdownCommand(
+                loop=loop,
+                result_future=result_future,
+            )
+        )
+
+        await result_future
+
+        if self._thread is not None:
+            self._thread.join()
+
+        self._thread = None
+        self._started = False
+
+    def _engine_loop(
+        self,
+        frontend_loop: asyncio.AbstractEventLoop,
+        ready_future: asyncio.Future,
+    ):
+        engine = None
+        streams: dict[int, _StreamState] = {}
+        shutdown_command = None
+
+        try:
+            engine = LLMEngine(
+                self.model,
+                **self.engine_kwargs,
+            )
+
+            frontend_loop.call_soon_threadsafe(
+                self._set_future_result,
+                ready_future,
+                None,
+            )
+
+            while True:
+                if engine.is_finished():
+                    command = self._commands.get()
+
+                    if isinstance(command, _ShutdownCommand):
+                        shutdown_command = command
+                        break
+
+                    self._handle_command(
+                        engine,
+                        streams,
+                        command,
+                    )
+                    continue
+
+                should_shutdown = False
+
+                while True:
+                    try:
+                        command = self._commands.get_nowait()
+                    except Empty:
+                        break
+
+                    if isinstance(command, _ShutdownCommand):
+                        shutdown_command = command
+                        should_shutdown = True
+                        break
+
+                    self._handle_command(
+                        engine,
+                        streams,
+                        command,
+                    )
+
+                if should_shutdown:
+                    break
+
+                events, _, _ = engine.step_with_events()
+
+                for event in events:
+                    stream_state = streams.get(event.seq_id)
+
+                    if stream_state is None:
+                        continue
+
+                    stream_state.token_ids.append(event.token_id)
+
+                    full_text = engine.tokenizer.decode(
+                        stream_state.token_ids,
+                        skip_special_tokens=True,
+                        clean_up_tokenization_spaces=False,
+                    )
+
+                    if full_text.startswith(stream_state.text):
+                        text_delta = full_text[len(stream_state.text):]
+                    else:
+                        text_delta = full_text
+
+                    stream_state.text = full_text
+
+                    output = RequestOutput(
+                        request_id=event.seq_id,
+                        token_id=event.token_id,
+                        text=text_delta,
+                        full_text=full_text,
+                        finished=event.finished,
+                        finish_reason=event.finish_reason,
+                    )
+
+                    stream_state.loop.call_soon_threadsafe(
+                        stream_state.output_queue.put_nowait,
+                        output,
+                    )
+
+                    if event.finished:
+                        streams.pop(event.seq_id, None)
+
+        except Exception as exc:
+            if not ready_future.done():
+                frontend_loop.call_soon_threadsafe(
+                    self._set_future_exception,
+                    ready_future,
+                    exc,
+                )
+            else:
+                self._fail_all_streams(streams, str(exc))
+
+        finally:
+            if engine is not None:
+                for request_id, stream_state in list(streams.items()):
+                    engine.abort_request(request_id)
+
+                    output = RequestOutput(
+                        request_id=request_id,
+                        token_id=None,
+                        text="",
+                        full_text=stream_state.text,
+                        finished=True,
+                        finish_reason="shutdown",
+                    )
+
+                    stream_state.loop.call_soon_threadsafe(
+                        stream_state.output_queue.put_nowait,
+                        output,
+                    )
+
+                engine.exit()
+
+            if shutdown_command is not None:
+                shutdown_command.loop.call_soon_threadsafe(
+                    self._set_future_result,
+                    shutdown_command.result_future,
+                    None,
+                )
+
+    def _handle_command(
+        self,
+        engine: LLMEngine,
+        streams: dict[int, _StreamState],
+        command: Any,
+    ):
+        if isinstance(command, _SubmitCommand):
+            try:
+                request_id = engine.add_request(
+                    command.prompt,
+                    command.sampling_params,
+                )
+
+                streams[request_id] = _StreamState(
+                    loop=command.loop,
+                    output_queue=command.output_queue,
+                )
+
+                command.loop.call_soon_threadsafe(
+                    self._set_future_result,
+                    command.result_future,
+                    request_id,
+                )
+            except Exception as exc:
+                command.loop.call_soon_threadsafe(
+                    self._set_future_exception,
+                    command.result_future,
+                    exc,
+                )
+            return
+
+        if isinstance(command, _AbortCommand):
+            aborted = engine.abort_request(command.request_id)
+            stream_state = streams.pop(command.request_id, None)
+
+            if aborted and stream_state is not None:
+                output = RequestOutput(
+                    request_id=command.request_id,
+                    token_id=None,
+                    text="",
+                    full_text=stream_state.text,
+                    finished=True,
+                    finish_reason="abort",
+                )
+
+                stream_state.loop.call_soon_threadsafe(
+                    stream_state.output_queue.put_nowait,
+                    output,
+                )
+
+            command.loop.call_soon_threadsafe(
+                self._set_future_result,
+                command.result_future,
+                aborted,
+            )
+            return
+
+        if isinstance(command, _MetricsCommand):
+            block_manager = engine.scheduler.block_manager
+
+            metrics = {
+                "waiting_requests": len(engine.scheduler.waiting),
+                "running_requests": len(engine.scheduler.running),
+                "used_kv_blocks": len(block_manager.used_block_ids),
+                "free_kv_blocks": len(block_manager.free_block_ids),
+            }
+
+            command.loop.call_soon_threadsafe(
+                self._set_future_result,
+                command.result_future,
+                metrics,
+            )
+            return
+
+        raise TypeError(
+            f"Unsupported engine command: {type(command).__name__}"
+        )
+
+    @staticmethod
+    def _set_future_result(
+        future: asyncio.Future,
+        result: Any,
+    ):
+        if not future.done():
+            future.set_result(result)
+
+
+    @staticmethod
+    def _set_future_exception(
+        future: asyncio.Future,
+        exception: BaseException,
+    ):
+        if not future.done():
+            future.set_exception(exception)
+
+
+    @staticmethod
+    def _fail_all_streams(
+        streams: dict[int, _StreamState],
+        message: str,
+    ):
+        for request_id, stream_state in streams.items():
+            output = RequestOutput(
+                request_id=request_id,
+                token_id=None,
+                text="",
+                full_text=stream_state.text,
+                finished=True,
+                finish_reason="error",
+                error=message,
+            )
+
+            stream_state.loop.call_soon_threadsafe(
+                stream_state.output_queue.put_nowait,
+                output,
+            )
