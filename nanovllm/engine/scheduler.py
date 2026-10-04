@@ -21,6 +21,22 @@ class Scheduler:
     def add(self, seq: Sequence):
         self.waiting.append(seq)
 
+    def abort(self, seq_id: int) -> bool:
+        for seq in self.waiting:
+            if seq.seq_id == seq_id:
+                self.waiting.remove(seq)
+                seq.status = SequenceStatus.ABORTED
+                return True
+
+        for seq in self.running:
+            if seq.seq_id == seq_id:
+                self.running.remove(seq)
+                self.block_manager.deallocate(seq)
+                seq.status = SequenceStatus.ABORTED
+                return True
+
+        return False
+
     def schedule(self) -> tuple[list[Sequence], bool]:
         # prefill
         scheduled_seqs = []

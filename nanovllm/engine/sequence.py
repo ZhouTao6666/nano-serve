@@ -9,6 +9,7 @@ class SequenceStatus(Enum):
     WAITING = auto()
     RUNNING = auto()
     FINISHED = auto()
+    ABORTED=auto()
 
 
 class Sequence:
@@ -62,6 +63,13 @@ class Sequence:
     @property
     def last_block_num_tokens(self):
         return self.num_tokens - (self.num_blocks - 1) * self.block_size
+
+    @property
+    def is_terminal(self):
+        return self.status in{
+            SequenceStatus.FINISHED,
+            SequenceStatus.ABORTED,
+        }
 
     def block(self, i):
         assert 0 <= i < self.num_blocks

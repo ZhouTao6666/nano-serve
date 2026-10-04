@@ -24,6 +24,7 @@ class TokenEvent:
 class LLMEngine:
 
     def __init__(self, model, **kwargs):
+        self._closed = False
         config_fields = {field.name for field in fields(Config)}
         config_kwargs = {k: v for k, v in kwargs.items() if k in config_fields}
         config = Config(model, **config_kwargs)
@@ -44,10 +45,18 @@ class LLMEngine:
         atexit.register(self.exit)
 
     def exit(self):
-        self.model_runner.call("exit")
-        del self.model_runner
-        for p in self.ps:
-            p.join()
+        if self._closed:
+            return
+
+        self._closed = True
+
+        model_runner = getattr(self, "model_runner", None)
+        if model_runner is not None:
+            model_runner.call("exit")
+            del self.model_runner
+
+        for process in self.ps:
+            process.join()
 
     def add_request(self, prompt: str | list[int], sampling_params: SamplingParams):
         if isinstance(prompt, str):
@@ -55,6 +64,9 @@ class LLMEngine:
         seq = Sequence(prompt, sampling_params,block_size=self.block_size)
         self.scheduler.add(seq)
         return seq.seq_id
+
+    def abort_request(self, seq_id: int) -> bool:
+        return self.scheduler.abort(seq_id)
 
     def step_with_events(self):
         seqs, is_prefill = self.scheduler.schedule()
