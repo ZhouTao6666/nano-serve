@@ -11,6 +11,15 @@ from nanovllm.engine.sequence import Sequence
 from nanovllm.engine.scheduler import Scheduler
 from nanovllm.engine.model_runner import ModelRunner
 
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class TokenEvent:
+    seq_id: int
+    token_id: int
+    finished: bool
+    finish_reason: str | None
 
 class LLMEngine:
 
@@ -45,13 +54,38 @@ class LLMEngine:
             prompt = self.tokenizer.encode(prompt)
         seq = Sequence(prompt, sampling_params,block_size=self.block_size)
         self.scheduler.add(seq)
+        return seq.seq_id
 
-    def step(self):
+    def step_with_events(self):
         seqs, is_prefill = self.scheduler.schedule()
         token_ids = self.model_runner.call("run", seqs, is_prefill)
         self.scheduler.postprocess(seqs, token_ids)
-        outputs = [(seq.seq_id, seq.completion_token_ids) for seq in seqs if seq.is_finished]
-        num_tokens = sum(len(seq) for seq in seqs) if is_prefill else -len(seqs)
+
+        events = []
+        for seq, token_id in zip(seqs, token_ids):
+            finish_reason = None
+            if seq.is_finished:
+                finish_reason = (
+                    "stop"
+                    if not seq.ignore_eos and token_id == self.scheduler.eos
+                    else "length"
+                )
+            events.append(
+                TokenEvent(seq.seq_id, token_id, seq.is_finished, finish_reason)
+            )
+
+        outputs = [
+            (seq.seq_id, seq.completion_token_ids)
+            for seq in seqs if seq.is_finished
+        ]
+        num_tokens = (
+            sum(len(seq) for seq in seqs)
+            if is_prefill else -len(seqs)
+        )
+        return events, outputs, num_tokens
+
+    def step(self):
+        _, outputs, num_tokens = self.step_with_events()
         return outputs, num_tokens
 
     def is_finished(self):
