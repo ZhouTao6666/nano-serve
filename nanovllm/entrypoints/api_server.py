@@ -267,6 +267,11 @@ def main():
         action="store_true",
     )
 
+    parser.add_argument(
+        "--enable-nvtx",
+        action="store_true",
+    )
+
     args = parser.parse_args()
 
     app = create_app(
@@ -275,6 +280,7 @@ def main():
         max_model_len=args.max_model_len,
         max_num_batched_tokens=args.max_num_batched_tokens,
         enforce_eager=args.enforce_eager,
+        enable_nvtx=args.enable_nvtx,
         tensor_parallel_size=1,
     )
 

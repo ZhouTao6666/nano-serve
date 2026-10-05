@@ -8,7 +8,7 @@ from typing import Any
 from nanovllm.engine.llm_engine import LLMEngine
 from nanovllm.sampling_params import SamplingParams
 from time import perf_counter
-
+import torch
 logger = logging.getLogger(__name__)
 
 
@@ -199,15 +199,37 @@ class AsyncLLMEngine:
         return await result_future
 
 
-    async def get_metrics(self) -> dict[str, int | str | bool | None]:
+    async def get_metrics(
+        self,
+    ) -> dict[str, int | float | str | bool | None]:
         if not self.is_running:
             return {
                 "engine_running": False,
                 "engine_error": self.failure_message,
+
                 "waiting_requests": 0,
                 "running_requests": 0,
+
                 "used_kv_blocks": 0,
                 "free_kv_blocks": 0,
+                "total_kv_blocks": 0,
+                "kv_cache_usage": 0.0,
+
+                "total_requests": 0,
+                "completed_requests": 0,
+                "total_aborts": 0,
+                "total_preemptions": 0,
+
+                "prefix_cache_hit_tokens": 0,
+                "prefix_cache_prompt_tokens": 0,
+                "prefix_cache_hit_rate": 0.0,
+
+                "peak_waiting_requests": 0,
+                "peak_running_requests": 0,
+                "peak_used_kv_blocks": 0,
+
+                "gpu_memory_allocated_mb": 0.0,
+                "gpu_peak_memory_allocated_mb": 0.0,
             }
 
         loop = asyncio.get_running_loop()
@@ -458,15 +480,67 @@ class AsyncLLMEngine:
             return
 
         if isinstance(command, _MetricsCommand):
-            block_manager = engine.scheduler.block_manager
+            scheduler = engine.scheduler
+            block_manager = scheduler.block_manager
+
+            used_kv_blocks = len(block_manager.used_block_ids)
+            free_kv_blocks = len(block_manager.free_block_ids)
+            total_kv_blocks = len(block_manager.blocks)
+
+            kv_cache_usage = (
+                used_kv_blocks / total_kv_blocks
+                if total_kv_blocks > 0
+                else 0.0
+            )
+
+            prefix_cache_hit_rate = (
+                scheduler.prefix_cache_hit_tokens
+                / scheduler.prefix_cache_prompt_tokens
+                if scheduler.prefix_cache_prompt_tokens > 0
+                else 0.0
+            )
 
             metrics = {
                 "engine_running": True,
                 "engine_error": None,
-                "waiting_requests": len(engine.scheduler.waiting),
-                "running_requests": len(engine.scheduler.running),
-                "used_kv_blocks": len(block_manager.used_block_ids),
-                "free_kv_blocks": len(block_manager.free_block_ids),
+
+                "waiting_requests": len(scheduler.waiting),
+                "running_requests": len(scheduler.running),
+
+                "used_kv_blocks": used_kv_blocks,
+                "free_kv_blocks": free_kv_blocks,
+                "total_kv_blocks": total_kv_blocks,
+                "kv_cache_usage": kv_cache_usage,
+
+                "total_requests": scheduler.total_requests,
+                "completed_requests": scheduler.completed_requests,
+                "total_aborts": scheduler.total_aborts,
+                "total_preemptions": scheduler.total_preemptions,
+
+                "prefix_cache_hit_tokens": (
+                    scheduler.prefix_cache_hit_tokens
+                ),
+                "prefix_cache_prompt_tokens": (
+                    scheduler.prefix_cache_prompt_tokens
+                ),
+                "prefix_cache_hit_rate": prefix_cache_hit_rate,
+
+                "peak_waiting_requests": (
+                    scheduler.peak_waiting_requests
+                ),
+                "peak_running_requests": (
+                    scheduler.peak_running_requests
+                ),
+                "peak_used_kv_blocks": (
+                    scheduler.peak_used_kv_blocks
+                ),
+
+                "gpu_memory_allocated_mb": (
+                    torch.cuda.memory_allocated() / 1024**2
+                ),
+                "gpu_peak_memory_allocated_mb": (
+                    torch.cuda.max_memory_allocated() / 1024**2
+                ),
             }
 
             command.loop.call_soon_threadsafe(

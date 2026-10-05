@@ -36,6 +36,7 @@ class LLMEngine:
         config_kwargs = {k: v for k, v in kwargs.items() if k in config_fields}
         config = Config(model, **config_kwargs)
         self.block_size=config.kvcache_block_size
+        self.enable_nvtx = config.enable_nvtx
         self.ps = []
         self.events = []
         ctx = mp.get_context("spawn")
@@ -92,10 +93,47 @@ class LLMEngine:
         return self.scheduler.abort(seq_id)
 
     def step_with_events(self):
-        seqs, is_prefill = self.scheduler.schedule()
-        token_ids = self.model_runner.call("run", seqs, is_prefill)
-        self.scheduler.postprocess(seqs, token_ids)
+        # 标记 Scheduler 调度过程。
+        if self.enable_nvtx:
+            torch.cuda.nvtx.range_push("scheduler.schedule")
 
+        try:
+            seqs, is_prefill = self.scheduler.schedule()
+        finally:
+            if self.enable_nvtx:
+                torch.cuda.nvtx.range_pop()
+
+        # 根据阶段区分 prefill 和 decode。
+        model_label = (
+            f"model.prefill:batch={len(seqs)}"
+            if is_prefill
+            else f"model.decode:batch={len(seqs)}"
+        )
+
+        if self.enable_nvtx:
+            torch.cuda.nvtx.range_push(model_label)
+
+        try:
+            token_ids = self.model_runner.call(
+                "run",
+                seqs,
+                is_prefill,
+            )
+        finally:
+            if self.enable_nvtx:
+                torch.cuda.nvtx.range_pop()
+
+        # 标记 token 后处理、完成检查和 KV Cache 释放过程。
+        if self.enable_nvtx:
+            torch.cuda.nvtx.range_push("scheduler.postprocess")
+
+        try:
+            self.scheduler.postprocess(seqs, token_ids)
+        finally:
+            if self.enable_nvtx:
+                torch.cuda.nvtx.range_pop()
+
+        # 从这里开始，保留原来的 events 构造代码。
         events = []
         for seq, token_id in zip(seqs, token_ids):
             finish_reason = None

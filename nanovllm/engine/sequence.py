@@ -34,7 +34,7 @@ class Sequence:
         self.first_token_time: float | None = None
         self.finished_time: float | None = None
         self.token_timestamps: list[float] = []
-        
+
         self.block_size=block_size
         self.seq_id = next(Sequence.counter)
         self.status = SequenceStatus.WAITING
@@ -44,6 +44,9 @@ class Sequence:
         self.num_prompt_tokens = len(token_ids)
         self.num_cached_tokens = 0
         self.block_table = []
+        # Prefix Cache 指标是否已经统计过。
+        # 抢占后请求可能重新 allocate，但不能重复计数。
+        self.prefix_cache_accounted = False
         self.temperature = sampling_params.temperature
         self.max_tokens = sampling_params.max_tokens
         self.ignore_eos = sampling_params.ignore_eos

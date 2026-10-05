@@ -15,26 +15,63 @@ class Scheduler:
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()
 
+        self.total_requests = 0
+        self.completed_requests = 0
+        self.total_aborts = 0
+        self.total_preemptions = 0
+
+        self.prefix_cache_hit_tokens = 0
+        self.prefix_cache_prompt_tokens = 0
+
+        self.peak_waiting_requests = 0
+        self.peak_running_requests = 0
+        self.peak_used_kv_blocks = 0
+
     def is_finished(self):
         return not self.waiting and not self.running
 
     def add(self, seq: Sequence):
         self.waiting.append(seq)
+        self.total_requests += 1
+        self._update_peaks()
+
+    def _update_peaks(self):
+        self.peak_waiting_requests = max(
+            self.peak_waiting_requests,
+            len(self.waiting),
+        )
+        self.peak_running_requests = max(
+            self.peak_running_requests,
+            len(self.running),
+        )
+        self.peak_used_kv_blocks = max(
+            self.peak_used_kv_blocks,
+            len(self.block_manager.used_block_ids),
+        )
 
     def abort(self, seq_id: int) -> bool:
+        # 请求还在等待队列中，尚未分配 KV Cache。
         for seq in self.waiting:
             if seq.seq_id == seq_id:
                 self.waiting.remove(seq)
                 seq.status = SequenceStatus.ABORTED
+
+                self.total_aborts += 1
+                self._update_peaks()
                 return True
 
+        # 请求正在运行，需要额外释放 KV Cache。
         for seq in self.running:
             if seq.seq_id == seq_id:
                 self.running.remove(seq)
                 self.block_manager.deallocate(seq)
                 seq.status = SequenceStatus.ABORTED
+
+                self.total_aborts += 1
+                self._update_peaks()
                 return True
 
+        # 没找到请求，不应该计入 abort。
         return False
 
     def schedule(self) -> tuple[list[Sequence], bool]:
@@ -52,11 +89,21 @@ class Scheduler:
             
             num_seqs += 1
             self.block_manager.allocate(seq)
+
+            # allocate() 执行后，num_cached_tokens 才是准确的。
+            # 一个请求只统计第一次 allocate，避免 preemption 后重复统计。
+            if not seq.prefix_cache_accounted:
+                self.prefix_cache_hit_tokens += seq.num_cached_tokens
+                self.prefix_cache_prompt_tokens += seq.num_prompt_tokens
+                seq.prefix_cache_accounted = True
+
             num_batched_tokens += len(seq) - seq.num_cached_tokens
+
             seq.status = SequenceStatus.RUNNING
             self.waiting.popleft()
             self.running.append(seq)
             scheduled_seqs.append(seq)
+            self._update_peaks()
         if scheduled_seqs:
             return scheduled_seqs, True
 
@@ -73,6 +120,10 @@ class Scheduler:
                 num_seqs += 1
                 self.block_manager.may_append(seq)
                 scheduled_seqs.append(seq)
+
+                # may_append() 可能为 decode 新分配一个 KV block。
+                self._update_peaks()
+
         assert scheduled_seqs
         self.running.extendleft(reversed(scheduled_seqs))
         return scheduled_seqs, False
@@ -82,7 +133,10 @@ class Scheduler:
         self.block_manager.deallocate(seq)
         self.waiting.appendleft(seq)
 
-    def postprocess(self, seqs: list[Sequence], token_ids: list[int]) -> list[bool]:
+        self.total_preemptions += 1
+        self._update_peaks()
+
+    def postprocess(self, seqs: list[Sequence], token_ids: list[int]) -> None:
         for seq, token_id in zip(seqs, token_ids):
             token_time = perf_counter()
 
@@ -92,8 +146,14 @@ class Scheduler:
             if seq.first_token_time is None:
                 seq.first_token_time = token_time
 
-            if (not seq.ignore_eos and token_id == self.eos) or seq.num_completion_tokens == seq.max_tokens:
+            if (
+                (not seq.ignore_eos and token_id == self.eos)
+                or seq.num_completion_tokens == seq.max_tokens
+            ):
                 seq.finished_time = token_time
                 seq.status = SequenceStatus.FINISHED
                 self.block_manager.deallocate(seq)
                 self.running.remove(seq)
+
+                self.completed_requests += 1
+                self._update_peaks()
