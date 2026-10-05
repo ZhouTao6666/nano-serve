@@ -1,0 +1,277 @@
+import argparse
+import json
+import time
+from contextlib import asynccontextmanager
+
+import uvicorn
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import BaseModel, Field
+from transformers import AutoTokenizer
+
+from nanovllm.engine.async_llm_engine import AsyncLLMEngine
+from nanovllm.sampling_params import SamplingParams
+
+
+class CompletionRequest(BaseModel):
+    model: str | None = None
+    prompt: str
+    max_tokens: int = Field(default=64, ge=1)
+    temperature: float = Field(default=1.0, ge=0)
+    stream: bool = False
+
+
+def create_app(
+    model_path: str,
+    **engine_kwargs,
+) -> FastAPI:
+    max_model_len = engine_kwargs.get("max_model_len", 4096)
+
+    tokenizer = AutoTokenizer.from_pretrained(
+        model_path,
+        use_fast=True,
+    )
+
+    engine = AsyncLLMEngine(
+        model_path,
+        **engine_kwargs,
+    )
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        await engine.start()
+        app.state.engine = engine
+        yield
+        await engine.close()
+
+    app = FastAPI(
+        title="NanoServe",
+        lifespan=lifespan,
+    )
+
+    @app.get("/health")
+    async def health():
+        if not engine.is_running:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "status": "unavailable",
+                    "engine_error": engine.failure_message,
+                },
+            )
+
+        return {
+            "status": "ok",
+            "engine_running": True,
+        }
+
+    @app.get("/metrics")
+    async def metrics():
+        return await engine.get_metrics()
+
+    async def create_non_streaming_response(
+        request_id: int,
+        body: CompletionRequest,
+        prompt_tokens: int,
+    ):
+        final_text = ""
+        completion_tokens = 0
+        finish_reason = None
+
+        async for output in engine.stream(request_id):
+            if output.error is not None:
+                raise RuntimeError(output.error)
+
+            if output.token_id is not None:
+                completion_tokens += 1
+
+            final_text = output.full_text
+            finish_reason = output.finish_reason
+
+        return {
+            "id": f"cmpl-{request_id}",
+            "object": "text_completion",
+            "created": int(time.time()),
+            "model": body.model or model_path,
+            "choices": [
+                {
+                    "text": final_text,
+                    "index": 0,
+                    "logprobs": None,
+                    "finish_reason": finish_reason,
+                }
+            ],
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens + completion_tokens,
+            },
+        }
+
+    async def create_streaming_response(
+        request_id: int,
+        body: CompletionRequest,
+    ):
+        try:
+            async for output in engine.stream(request_id):
+                if output.error is not None:
+                    error_data = {
+                        "error": {
+                            "message": output.error,
+                            "type": "engine_error",
+                        }
+                    }
+                    yield f"data: {json.dumps(error_data)}\n\n"
+                    return
+
+                chunk = {
+                    "id": f"cmpl-{request_id}",
+                    "object": "text_completion",
+                    "created": int(time.time()),
+                    "model": body.model or model_path,
+                    "choices": [
+                        {
+                            "text": output.text,
+                            "index": 0,
+                            "logprobs": None,
+                            "finish_reason": output.finish_reason,
+                        }
+                    ],
+                }
+
+                yield (
+                    "data: "
+                    + json.dumps(chunk, ensure_ascii=False)
+                    + "\n\n"
+                )
+
+            yield "data: [DONE]\n\n"
+
+        finally:
+            await engine.abort_request(request_id)
+
+    @app.post("/v1/completions")
+    async def completions(body: CompletionRequest):
+        prompt_token_ids = tokenizer.encode(body.prompt)
+
+        if not prompt_token_ids:
+            raise HTTPException(
+                status_code=400,
+                detail="prompt must contain at least one token",
+            )
+
+        requested_tokens = len(prompt_token_ids) + body.max_tokens
+        if requested_tokens > max_model_len:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"prompt tokens ({len(prompt_token_ids)}) + "
+                    f"max_tokens ({body.max_tokens}) exceeds "
+                    f"max_model_len ({max_model_len})"
+                ),
+            )
+
+        sampling_params = SamplingParams(
+            temperature=body.temperature,
+            max_tokens=body.max_tokens,
+            ignore_eos=False,
+        )
+
+        try:
+            request_id = await engine.add_request(
+                body.prompt,
+                sampling_params,
+            )
+        except RuntimeError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail=str(exc),
+            ) from exc
+
+        if body.stream:
+            return StreamingResponse(
+                create_streaming_response(
+                    request_id,
+                    body,
+                ),
+                media_type="text/event-stream",
+                headers={
+                    "Cache-Control": "no-cache",
+                    "Connection": "keep-alive",
+                },
+            )
+
+        try:
+            response = await create_non_streaming_response(
+                request_id,
+                body,
+                prompt_tokens=len(prompt_token_ids),
+            )
+        except RuntimeError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail=str(exc),
+            ) from exc
+
+        return JSONResponse(response)
+
+    return app
+
+
+def main():
+    parser = argparse.ArgumentParser()
+
+    parser.add_argument(
+        "--model",
+        required=True,
+    )
+    parser.add_argument(
+        "--host",
+        default="127.0.0.1",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=8000,
+    )
+    parser.add_argument(
+        "--gpu-memory-utilization",
+        type=float,
+        default=0.8,
+    )
+    parser.add_argument(
+        "--max-model-len",
+        type=int,
+        default=2048,
+    )
+    parser.add_argument(
+        "--max-num-batched-tokens",
+        type=int,
+        default=2048,
+    )
+    parser.add_argument(
+        "--enforce-eager",
+        action="store_true",
+    )
+
+    args = parser.parse_args()
+
+    app = create_app(
+        model_path=args.model,
+        gpu_memory_utilization=args.gpu_memory_utilization,
+        max_model_len=args.max_model_len,
+        max_num_batched_tokens=args.max_num_batched_tokens,
+        enforce_eager=args.enforce_eager,
+        tensor_parallel_size=1,
+    )
+
+    uvicorn.run(
+        app,
+        host=args.host,
+        port=args.port,
+        workers=1,
+    )
+
+
+if __name__ == "__main__":
+    main()

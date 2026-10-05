@@ -1,18 +1,18 @@
 import atexit
-from dataclasses import fields
+import gc
+from dataclasses import dataclass, fields
 from time import perf_counter
+
+import torch
+import torch.multiprocessing as mp
 from tqdm.auto import tqdm
 from transformers import AutoTokenizer
-import torch.multiprocessing as mp
 
 from nanovllm.config import Config
 from nanovllm.sampling_params import SamplingParams
 from nanovllm.engine.sequence import Sequence
 from nanovllm.engine.scheduler import Scheduler
 from nanovllm.engine.model_runner import ModelRunner
-
-from dataclasses import dataclass
-
 
 @dataclass(frozen=True)
 class TokenEvent:
@@ -54,9 +54,20 @@ class LLMEngine:
         if model_runner is not None:
             model_runner.call("exit")
             del self.model_runner
+            del model_runner
 
         for process in self.ps:
             process.join()
+
+        # Repeated engine construction happens in tests and can also happen
+        # during an in-process service restart. Deleting the runner releases
+        # its tensors, while empty_cache returns cached allocations to CUDA so
+        # the next engine can size and allocate its KV cache correctly.
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+        atexit.unregister(self.exit)
 
     def add_request(self, prompt: str | list[int], sampling_params: SamplingParams):
         if isinstance(prompt, str):

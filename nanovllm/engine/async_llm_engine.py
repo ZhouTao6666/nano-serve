@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from dataclasses import dataclass, field
 from queue import Empty, Queue
 from threading import Thread
@@ -6,6 +7,9 @@ from typing import Any
 
 from nanovllm.engine.llm_engine import LLMEngine
 from nanovllm.sampling_params import SamplingParams
+
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -54,6 +58,7 @@ class _ShutdownCommand:
     loop: asyncio.AbstractEventLoop
     result_future: asyncio.Future
 
+
 class AsyncLLMEngine:
 
     def __init__(self, model: str, **engine_kwargs):
@@ -63,6 +68,7 @@ class AsyncLLMEngine:
         self._commands: Queue = Queue()
         self._thread: Thread | None = None
         self._started = False
+        self._failure: BaseException | None = None
         self._output_queues: dict[int, asyncio.Queue] = {}
 
     @property
@@ -73,12 +79,19 @@ class AsyncLLMEngine:
             and self._thread.is_alive()
         )
 
+    @property
+    def failure_message(self) -> str | None:
+        if self._failure is None:
+            return None
+        return f"{type(self._failure).__name__}: {self._failure}"
+
     async def start(self):
         if self._started:
             return
 
         loop = asyncio.get_running_loop()
         ready_future = loop.create_future()
+        self._failure = None
 
         self._thread = Thread(
             target=self._engine_loop,
@@ -97,6 +110,11 @@ class AsyncLLMEngine:
         sampling_params: SamplingParams,
     ) -> int:
         if not self.is_running:
+            if self._failure is not None:
+                raise RuntimeError(
+                    "AsyncLLMEngine worker failed: "
+                    f"{self.failure_message}"
+                ) from self._failure
             raise RuntimeError("AsyncLLMEngine is not running")
 
         loop = asyncio.get_running_loop()
@@ -157,9 +175,11 @@ class AsyncLLMEngine:
         return await result_future
 
 
-    async def get_metrics(self) -> dict[str, int]:
+    async def get_metrics(self) -> dict[str, int | str | bool | None]:
         if not self.is_running:
             return {
+                "engine_running": False,
+                "engine_error": self.failure_message,
                 "waiting_requests": 0,
                 "running_requests": 0,
                 "used_kv_blocks": 0,
@@ -180,23 +200,24 @@ class AsyncLLMEngine:
 
 
     async def close(self):
-        if not self.is_running:
+        if self._thread is None:
+            self._started = False
             return
 
-        loop = asyncio.get_running_loop()
-        result_future = loop.create_future()
+        if self._thread.is_alive():
+            loop = asyncio.get_running_loop()
+            result_future = loop.create_future()
 
-        self._commands.put(
-            _ShutdownCommand(
-                loop=loop,
-                result_future=result_future,
+            self._commands.put(
+                _ShutdownCommand(
+                    loop=loop,
+                    result_future=result_future,
+                )
             )
-        )
 
-        await result_future
+            await result_future
 
-        if self._thread is not None:
-            self._thread.join()
+        self._thread.join()
 
         self._thread = None
         self._started = False
@@ -259,6 +280,12 @@ class AsyncLLMEngine:
                 if should_shutdown:
                     break
 
+                # An abort command may have removed the last active request.
+                # Re-check before calling Scheduler.schedule(), which requires
+                # at least one waiting or running sequence.
+                if engine.is_finished():
+                    continue
+
                 events, _, _ = engine.step_with_events()
 
                 for event in events:
@@ -300,6 +327,9 @@ class AsyncLLMEngine:
                         streams.pop(event.seq_id, None)
 
         except Exception as exc:
+            self._failure = exc
+            logger.exception("AsyncLLMEngine worker crashed")
+
             if not ready_future.done():
                 frontend_loop.call_soon_threadsafe(
                     self._set_future_exception,
@@ -398,6 +428,8 @@ class AsyncLLMEngine:
             block_manager = engine.scheduler.block_manager
 
             metrics = {
+                "engine_running": True,
+                "engine_error": None,
                 "waiting_requests": len(engine.scheduler.waiting),
                 "running_requests": len(engine.scheduler.running),
                 "used_kv_blocks": len(block_manager.used_block_ids),
