@@ -56,6 +56,49 @@ async def test_async_engine_streams_tokens():
         )
         assert outputs[-1].finished is True
         assert outputs[-1].finish_reason == "length"
+        first_output = outputs[0]
+        last_output = outputs[-1]
+
+        assert (
+            first_output.arrival_time
+            <= first_output.admitted_time
+            <= first_output.first_scheduled_time
+            <= first_output.first_token_time
+        )
+
+        token_timestamps = [
+            output.token_time
+            for output in outputs
+        ]
+
+        assert len(token_timestamps) == 4
+        assert token_timestamps == sorted(token_timestamps)
+
+        assert (
+            first_output.first_token_time
+            == token_timestamps[0]
+        )
+
+        assert all(
+            output.finished_time is None
+            for output in outputs[:-1]
+        )
+
+        assert (
+            last_output.finished_time
+            == token_timestamps[-1]
+        )
+
+        assert last_output.server_timing == {
+            "arrival": last_output.arrival_time,
+            "admitted": last_output.admitted_time,
+            "first_scheduled": (
+                last_output.first_scheduled_time
+            ),
+            "first_token": last_output.first_token_time,
+            "token": last_output.token_time,
+            "finished": last_output.finished_time,
+        }
     finally:
         await engine.close()
 

@@ -7,7 +7,7 @@ from typing import Any
 
 from nanovllm.engine.llm_engine import LLMEngine
 from nanovllm.sampling_params import SamplingParams
-
+from time import perf_counter
 
 logger = logging.getLogger(__name__)
 
@@ -22,6 +22,24 @@ class RequestOutput:
     finish_reason: str | None = None
     error: str | None = None
 
+    arrival_time: float | None = None
+    admitted_time: float | None = None
+    first_scheduled_time: float | None = None
+    first_token_time: float | None = None
+    token_time: float | None = None
+    finished_time: float | None = None
+
+    @property
+    def server_timing(self) -> dict[str, float | None]:
+        return {
+            "arrival": self.arrival_time,
+            "admitted": self.admitted_time,
+            "first_scheduled": self.first_scheduled_time,
+            "first_token": self.first_token_time,
+            "token": self.token_time,
+            "finished": self.finished_time,
+        }
+
 
 @dataclass
 class _StreamState:
@@ -35,6 +53,7 @@ class _StreamState:
 class _SubmitCommand:
     prompt: str | list[int]
     sampling_params: SamplingParams
+    arrival_time: float
     loop: asyncio.AbstractEventLoop
     output_queue: asyncio.Queue
     result_future: asyncio.Future
@@ -108,6 +127,7 @@ class AsyncLLMEngine:
         self,
         prompt: str | list[int],
         sampling_params: SamplingParams,
+        arrival_time: float | None = None,
     ) -> int:
         if not self.is_running:
             if self._failure is not None:
@@ -117,6 +137,9 @@ class AsyncLLMEngine:
                 ) from self._failure
             raise RuntimeError("AsyncLLMEngine is not running")
 
+        if arrival_time is None:
+            arrival_time = perf_counter()
+
         loop = asyncio.get_running_loop()
         result_future = loop.create_future()
         output_queue = asyncio.Queue()
@@ -125,6 +148,7 @@ class AsyncLLMEngine:
             _SubmitCommand(
                 prompt=prompt,
                 sampling_params=sampling_params,
+                arrival_time=arrival_time,
                 loop=loop,
                 output_queue=output_queue,
                 result_future=result_future,
@@ -316,6 +340,14 @@ class AsyncLLMEngine:
                         full_text=full_text,
                         finished=event.finished,
                         finish_reason=event.finish_reason,
+                        arrival_time=event.arrival_time,
+                        admitted_time=event.admitted_time,
+                        first_scheduled_time=(
+                            event.first_scheduled_time
+                        ),
+                        first_token_time=event.first_token_time,
+                        token_time=event.token_time,
+                        finished_time=event.finished_time,
                     )
 
                     stream_state.loop.call_soon_threadsafe(
@@ -378,6 +410,7 @@ class AsyncLLMEngine:
                 request_id = engine.add_request(
                     command.prompt,
                     command.sampling_params,
+                    arrival_time=command.arrival_time,
                 )
 
                 streams[request_id] = _StreamState(

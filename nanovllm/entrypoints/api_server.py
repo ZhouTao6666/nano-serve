@@ -11,7 +11,7 @@ from transformers import AutoTokenizer
 
 from nanovllm.engine.async_llm_engine import AsyncLLMEngine
 from nanovllm.sampling_params import SamplingParams
-
+from time import perf_counter
 
 class CompletionRequest(BaseModel):
     model: str | None = None
@@ -77,6 +77,7 @@ def create_app(
         final_text = ""
         completion_tokens = 0
         finish_reason = None
+        server_timing = None
 
         async for output in engine.stream(request_id):
             if output.error is not None:
@@ -87,6 +88,7 @@ def create_app(
 
             final_text = output.full_text
             finish_reason = output.finish_reason
+            server_timing = output.server_timing
 
         return {
             "id": f"cmpl-{request_id}",
@@ -105,6 +107,10 @@ def create_app(
                 "prompt_tokens": prompt_tokens,
                 "completion_tokens": completion_tokens,
                 "total_tokens": prompt_tokens + completion_tokens,
+            },
+            "nanovllm": {
+                "request_id": request_id,
+                "server_timing": server_timing,
             },
         }
 
@@ -137,6 +143,11 @@ def create_app(
                             "finish_reason": output.finish_reason,
                         }
                     ],
+                    "nanovllm": {
+                        "request_id": output.request_id,
+                        "token_id": output.token_id,
+                        "server_timing": output.server_timing,
+                    },
                 }
 
                 yield (
@@ -152,6 +163,7 @@ def create_app(
 
     @app.post("/v1/completions")
     async def completions(body: CompletionRequest):
+        server_arrival_time = perf_counter()
         prompt_token_ids = tokenizer.encode(body.prompt)
 
         if not prompt_token_ids:
@@ -181,6 +193,7 @@ def create_app(
             request_id = await engine.add_request(
                 body.prompt,
                 sampling_params,
+                arrival_time=server_arrival_time,
             )
         except RuntimeError as exc:
             raise HTTPException(

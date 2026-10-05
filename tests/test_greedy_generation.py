@@ -109,3 +109,34 @@ def test_engine_emits_one_event_per_generated_token(llm):
         event.token_id
         for event in received_events
     ]
+
+    first_event = received_events[0]
+    last_event = received_events[-1]
+
+    assert (
+        first_event.arrival_time
+        <= first_event.admitted_time
+        <= first_event.first_scheduled_time
+        <= first_event.first_token_time
+    )
+
+    token_timestamps = [
+        event.token_time
+        for event in received_events
+    ]
+
+    assert len(token_timestamps) == 3
+    assert token_timestamps == sorted(token_timestamps)
+
+    assert (
+        first_event.first_token_time
+        == token_timestamps[0]
+    )
+
+    assert received_events[0].finished_time is None
+    assert received_events[1].finished_time is None
+
+    assert (
+        last_event.finished_time
+        == token_timestamps[-1]
+    )

@@ -3,7 +3,7 @@ from collections import deque
 from nanovllm.config import Config
 from nanovllm.engine.sequence import Sequence, SequenceStatus
 from nanovllm.engine.block_manager import BlockManager
-
+from time import perf_counter
 
 class Scheduler:
 
@@ -46,6 +46,10 @@ class Scheduler:
             seq = self.waiting[0]
             if num_batched_tokens + len(seq) > self.max_num_batched_tokens or not self.block_manager.can_allocate(seq):
                 break
+
+            if seq.first_scheduled_time is None:
+                seq.first_scheduled_time = perf_counter()
+            
             num_seqs += 1
             self.block_manager.allocate(seq)
             num_batched_tokens += len(seq) - seq.num_cached_tokens
@@ -80,8 +84,16 @@ class Scheduler:
 
     def postprocess(self, seqs: list[Sequence], token_ids: list[int]) -> list[bool]:
         for seq, token_id in zip(seqs, token_ids):
+            token_time = perf_counter()
+
             seq.append_token(token_id)
+            seq.token_timestamps.append(token_time)
+
+            if seq.first_token_time is None:
+                seq.first_token_time = token_time
+
             if (not seq.ignore_eos and token_id == self.eos) or seq.num_completion_tokens == seq.max_tokens:
+                seq.finished_time = token_time
                 seq.status = SequenceStatus.FINISHED
                 self.block_manager.deallocate(seq)
                 self.running.remove(seq)

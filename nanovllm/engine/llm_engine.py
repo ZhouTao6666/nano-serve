@@ -21,6 +21,13 @@ class TokenEvent:
     finished: bool
     finish_reason: str | None
 
+    arrival_time: float
+    admitted_time: float
+    first_scheduled_time: float | None
+    first_token_time: float | None
+    token_time: float
+    finished_time: float | None
+    
 class LLMEngine:
 
     def __init__(self, model, **kwargs):
@@ -69,10 +76,15 @@ class LLMEngine:
 
         atexit.unregister(self.exit)
 
-    def add_request(self, prompt: str | list[int], sampling_params: SamplingParams):
+    def add_request(self, prompt: str | list[int], sampling_params: SamplingParams,arrival_time: float | None = None) -> int:
+        if arrival_time is None:
+            arrival_time = perf_counter()
+
         if isinstance(prompt, str):
             prompt = self.tokenizer.encode(prompt)
-        seq = Sequence(prompt, sampling_params,block_size=self.block_size)
+
+        admitted_time = perf_counter()
+        seq = Sequence(prompt, sampling_params,block_size=self.block_size,arrival_time=arrival_time,admitted_time=admitted_time)
         self.scheduler.add(seq)
         return seq.seq_id
 
@@ -94,7 +106,18 @@ class LLMEngine:
                     else "length"
                 )
             events.append(
-                TokenEvent(seq.seq_id, token_id, seq.is_finished, finish_reason)
+                TokenEvent(
+                    seq_id=seq.seq_id,
+                    token_id=token_id,
+                    finished=seq.is_finished,
+                    finish_reason=finish_reason,
+                    arrival_time=seq.arrival_time,
+                    admitted_time=seq.admitted_time,
+                    first_scheduled_time=seq.first_scheduled_time,
+                    first_token_time=seq.first_token_time,
+                    token_time=seq.token_timestamps[-1],
+                    finished_time=seq.finished_time,
+                )
             )
 
         outputs = [

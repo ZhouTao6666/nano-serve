@@ -3,7 +3,7 @@ from enum import Enum, auto
 from itertools import count
 
 from nanovllm.sampling_params import SamplingParams
-
+from time import perf_counter
 
 class SequenceStatus(Enum):
     WAITING = auto()
@@ -15,8 +15,26 @@ class SequenceStatus(Enum):
 class Sequence:
     counter = count()
 
-    def __init__(self, token_ids: list[int], sampling_params = SamplingParams(),block_size:int=256):
+    def __init__(self, token_ids: list[int], sampling_params = SamplingParams(),block_size:int=256,arrival_time: float | None = None,admitted_time: float | None = None):
         assert block_size>0
+        now = perf_counter()
+
+        self.arrival_time = (
+            arrival_time
+            if arrival_time is not None
+            else now
+        )
+        self.admitted_time = (
+            admitted_time
+            if admitted_time is not None
+            else now
+        )
+
+        self.first_scheduled_time: float | None = None
+        self.first_token_time: float | None = None
+        self.finished_time: float | None = None
+        self.token_timestamps: list[float] = []
+        
         self.block_size=block_size
         self.seq_id = next(Sequence.counter)
         self.status = SequenceStatus.WAITING
