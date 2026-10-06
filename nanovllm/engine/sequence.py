@@ -44,8 +44,8 @@ class Sequence:
         self.num_prompt_tokens = len(token_ids)
         self.num_cached_tokens = 0
         self.block_table = []
-        # Prefix Cache 指标是否已经统计过。
-        # 抢占后请求可能重新 allocate，但不能重复计数。
+        # Track whether prefix-cache metrics were already counted. A
+        # preempted sequence may be allocated again but must not be recounted.
         self.prefix_cache_accounted = False
         self.temperature = sampling_params.temperature
         self.max_tokens = sampling_params.max_tokens

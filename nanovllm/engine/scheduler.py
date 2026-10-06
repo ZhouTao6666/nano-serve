@@ -50,7 +50,7 @@ class Scheduler:
         )
 
     def abort(self, seq_id: int) -> bool:
-        # 请求还在等待队列中，尚未分配 KV Cache。
+        # Waiting requests have not allocated KV cache yet.
         for seq in self.waiting:
             if seq.seq_id == seq_id:
                 self.waiting.remove(seq)
@@ -60,7 +60,7 @@ class Scheduler:
                 self._update_peaks()
                 return True
 
-        # 请求正在运行，需要额外释放 KV Cache。
+        # Running requests must release their KV cache blocks.
         for seq in self.running:
             if seq.seq_id == seq_id:
                 self.running.remove(seq)
@@ -71,7 +71,7 @@ class Scheduler:
                 self._update_peaks()
                 return True
 
-        # 没找到请求，不应该计入 abort。
+        # Do not count an abort when no matching request exists.
         return False
 
     def schedule(self) -> tuple[list[Sequence], bool]:
@@ -90,8 +90,8 @@ class Scheduler:
             num_seqs += 1
             self.block_manager.allocate(seq)
 
-            # allocate() 执行后，num_cached_tokens 才是准确的。
-            # 一个请求只统计第一次 allocate，避免 preemption 后重复统计。
+            # num_cached_tokens is valid only after allocate(). Account for
+            # each request once to avoid double counting after preemption.
             if not seq.prefix_cache_accounted:
                 self.prefix_cache_hit_tokens += seq.num_cached_tokens
                 self.prefix_cache_prompt_tokens += seq.num_prompt_tokens
@@ -121,7 +121,7 @@ class Scheduler:
                 self.block_manager.may_append(seq)
                 scheduled_seqs.append(seq)
 
-                # may_append() 可能为 decode 新分配一个 KV block。
+                # may_append() may allocate a new block for decode.
                 self._update_peaks()
 
         assert scheduled_seqs

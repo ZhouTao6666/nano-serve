@@ -12,6 +12,18 @@ from benchmarks.serving.workloads import run_fixed_concurrency
 from benchmarks.serving.workloads import run_poisson
 from benchmarks.serving.workloads import run_scheduled
 
+from datetime import datetime
+from pathlib import Path
+from time import perf_counter
+from typing import Any
+
+from benchmarks.serving.metrics import build_summary
+from benchmarks.serving.metrics import get_environment_info
+from benchmarks.serving.metrics import get_git_info
+from benchmarks.serving.metrics import make_run_directory
+from benchmarks.serving.metrics import poll_metrics
+from benchmarks.serving.metrics import save_benchmark_results
+
 def format_metric(value: float | None) -> str:
     if value is None:
         return "N/A"
@@ -101,87 +113,293 @@ def print_compact_results(
     print(f"successful requests: {successful}")
     print(f"failed requests:     {len(results) - successful}")
 
+def format_number(
+    value: float | None,
+    digits: int = 3,
+) -> str:
+    if value is None:
+        return "N/A"
 
-async def main_async(args: argparse.Namespace) -> None:
+    return f"{value:.{digits}f}"
+
+
+def print_summary(
+    summary: dict[str, Any],
+) -> None:
+    print()
+    print("Serving benchmark summary")
+    print("-------------------------")
+
+    requests = summary["requests"]
+    throughput = summary["throughput"]
+    latency = summary["latency_ms"]
+
+    print(f"total requests:      {requests['total']}")
+    print(f"successful requests: {requests['successful']}")
+    print(f"failed requests:     {requests['failed']}")
+    print(
+        "success rate:       "
+        f"{requests['success_rate'] * 100:.2f}%"
+    )
+    print(
+        "duration:           "
+        f"{format_number(summary['duration_s'])} s"
+    )
+    print(
+        "request throughput: "
+        f"{format_number(throughput['requests_per_second'])} req/s"
+    )
+    print(
+        "input throughput:   "
+        f"{format_number(throughput['input_tokens_per_second'])} tok/s"
+    )
+    print(
+        "output throughput:  "
+        f"{format_number(throughput['output_tokens_per_second'])} tok/s"
+    )
+
+    print()
+    print(
+        "metric                 mean       p50       p95"
+        "       p99       max"
+    )
+
+    metric_names = [
+        ("TTFT", "ttft"),
+        ("TPOT", "tpot"),
+        ("E2E", "e2e"),
+        ("ITL all tokens", "all_token_itl"),
+        (
+            "ITL per-request",
+            "per_request_mean_itl",
+        ),
+    ]
+
+    for display_name, key in metric_names:
+        stats = latency[key]
+
+        print(
+            f"{display_name:<21} "
+            f"{format_number(stats['mean']):>9} "
+            f"{format_number(stats['p50']):>9} "
+            f"{format_number(stats['p95']):>9} "
+            f"{format_number(stats['p99']):>9} "
+            f"{format_number(stats['max']):>9}"
+        )
+
+
+async def main_async(
+    args: argparse.Namespace,
+) -> None:
     tokenizer = AutoTokenizer.from_pretrained(
         args.model,
         use_fast=True,
     )
 
-    # The benchmark normally targets a local NanoServe instance. Ignore
-    # HTTP_PROXY/HTTPS_PROXY so that 127.0.0.1 is never routed through a
-    # desktop proxy, which can otherwise turn a healthy local response into
-    # a misleading 502 Bad Gateway.
-    async with httpx.AsyncClient(trust_env=False) as client:
-        if args.mode == "single":
-            input_token_ids = tokenizer.encode(args.prompt)
+    repo_root = Path(__file__).resolve().parents[2]
 
-            result = await send_request(
-                client=client,
-                url=args.url,
-                request_index=0,
-                prompt=args.prompt,
-                input_tokens=len(input_token_ids),
-                output_tokens=args.max_tokens,
+    metrics_samples: list[dict[str, Any]] = []
+    metrics_stop_event = asyncio.Event()
+    metrics_origin_time = perf_counter()
+
+    # Use separate clients so metrics polling does not occupy request
+    # connections.
+    async with (
+        httpx.AsyncClient(
+            trust_env=False,
+        ) as request_client,
+        httpx.AsyncClient(
+            trust_env=False,
+        ) as metrics_client,
+    ):
+        metrics_task = asyncio.create_task(
+            poll_metrics(
+                client=metrics_client,
+                metrics_url=args.metrics_url,
+                stop_event=metrics_stop_event,
+                samples=metrics_samples,
+                origin_time=metrics_origin_time,
+                interval=args.metrics_interval,
             )
-
-            print_result(result)
-
-            if not result.success:
-                raise SystemExit(1)
-
-            return
-
-        specs = build_workload(
-            workload=args.workload,
-            num_requests=args.num_requests,
-            seed=args.seed,
-            vocab_size=tokenizer.vocab_size,
-            special_token_ids=set(tokenizer.all_special_ids),
-            max_model_len=args.max_model_len,
         )
 
-        async def send(spec: RequestSpec) -> RequestResult:
-            return await send_request(
-                client=client,
-                url=args.url,
-                request_index=spec.request_index,
-                prompt=spec.prompt,
-                input_tokens=spec.input_tokens,
-                output_tokens=spec.output_tokens,
-            )
-
-        if args.mode == "fixed-concurrency":
-            results = await run_fixed_concurrency(
-                specs=specs,
-                concurrency=args.concurrency,
-                send=send,
-            )
-
-        elif args.mode == "poisson":
-            results = await run_poisson(
-                specs=specs,
-                request_rate=args.request_rate,
-                seed=args.seed + 1,
-                send=send,
-            )
-
-        elif args.mode == "scheduled":
-            if args.workload != "hol_blocking":
-                raise ValueError(
-                    "scheduled mode currently requires "
-                    "--workload hol_blocking"
+        try:
+            if args.mode == "single":
+                input_token_ids = tokenizer.encode(
+                    args.prompt
                 )
 
-            results = await run_scheduled(
-                specs=specs,
-                send=send,
-            )
+                result = await send_request(
+                    client=request_client,
+                    url=args.url,
+                    request_index=0,
+                    prompt=args.prompt,
+                    input_tokens=len(input_token_ids),
+                    output_tokens=args.max_tokens,
+                )
 
-        else:
-            raise ValueError(f"unsupported mode: {args.mode}")
+                results = [result]
+                workload_input_lengths = [
+                    len(input_token_ids)
+                ]
+                workload_output_lengths = [
+                    args.max_tokens
+                ]
 
-    print_compact_results(results)
+            else:
+                specs = build_workload(
+                    workload=args.workload,
+                    num_requests=args.num_requests,
+                    seed=args.seed,
+                    vocab_size=tokenizer.vocab_size,
+                    special_token_ids=set(
+                        tokenizer.all_special_ids
+                    ),
+                    max_model_len=args.max_model_len,
+                )
+
+                workload_input_lengths = [
+                    spec.input_tokens
+                    for spec in specs
+                ]
+                workload_output_lengths = [
+                    spec.output_tokens
+                    for spec in specs
+                ]
+
+                async def send(
+                    spec: RequestSpec,
+                ) -> RequestResult:
+                    return await send_request(
+                        client=request_client,
+                        url=args.url,
+                        request_index=spec.request_index,
+                        prompt=spec.prompt,
+                        input_tokens=spec.input_tokens,
+                        output_tokens=spec.output_tokens,
+                    )
+
+                if args.mode == "fixed-concurrency":
+                    results = await run_fixed_concurrency(
+                        specs=specs,
+                        concurrency=args.concurrency,
+                        send=send,
+                    )
+
+                elif args.mode == "poisson":
+                    results = await run_poisson(
+                        specs=specs,
+                        request_rate=args.request_rate,
+                        seed=args.seed + 1,
+                        send=send,
+                    )
+
+                elif args.mode == "scheduled":
+                    results = await run_scheduled(
+                        specs=specs,
+                        send=send,
+                    )
+
+                else:
+                    raise ValueError(
+                        f"unsupported mode: {args.mode}"
+                    )
+
+        finally:
+            # Stop metrics polling on both success and failure.
+            metrics_stop_event.set()
+            await metrics_task
+
+    results = sorted(
+        results,
+        key=lambda result: result.request_index,
+    )
+
+    summary = build_summary(results)
+
+    if args.mode == "single":
+        print_result(results[0])
+    else:
+        print_compact_results(results)
+
+    print_summary(summary)
+
+    if args.mode == "poisson":
+        run_label = (
+            f"poisson-{args.request_rate:g}rps"
+        )
+    elif args.mode == "fixed-concurrency":
+        run_label = (
+            f"fixed-concurrency-{args.concurrency}"
+        )
+    elif args.mode == "scheduled":
+        run_label = "scheduled-hol-blocking"
+    else:
+        run_label = "single"
+
+    output_directory = make_run_directory(
+        output_root=Path(args.output_dir),
+        run_label=run_label,
+    )
+
+    config = {
+        "created_at": datetime.now().astimezone().isoformat(),
+        "git": get_git_info(repo_root),
+        "environment": get_environment_info(),
+        "benchmark": {
+            "url": args.url,
+            "metrics_url": args.metrics_url,
+            "model": args.model,
+            "mode": args.mode,
+            "workload": args.workload,
+            "num_requests": (
+                1
+                if args.mode == "single"
+                else len(results)
+            ),
+            "concurrency": (
+                args.concurrency
+                if args.mode == "fixed-concurrency"
+                else None
+            ),
+            "request_rate": (
+                args.request_rate
+                if args.mode == "poisson"
+                else None
+            ),
+            "seed": args.seed,
+            "max_model_len": args.max_model_len,
+            "metrics_interval": args.metrics_interval,
+        },
+        "workload": {
+            "input_tokens_min": min(
+                workload_input_lengths
+            ),
+            "input_tokens_max": max(
+                workload_input_lengths
+            ),
+            "output_tokens_min": min(
+                workload_output_lengths
+            ),
+            "output_tokens_max": max(
+                workload_output_lengths
+            ),
+        },
+        "server": {
+            "startup_args": args.server_args,
+        },
+    }
+
+    save_benchmark_results(
+        output_directory=output_directory,
+        config=config,
+        summary=summary,
+        results=results,
+        metrics_samples=metrics_samples,
+    )
+
+    print()
+    print(f"Results saved to: {output_directory}")
 
     if any(not result.success for result in results):
         raise SystemExit(1)
@@ -248,7 +466,7 @@ def main() -> None:
         default=2048,
     )
 
-    # single 模式使用。
+    # Used by single-request mode.
     parser.add_argument(
         "--prompt",
         default="Write a short story about CUDA.",
@@ -257,6 +475,29 @@ def main() -> None:
         "--max-tokens",
         type=int,
         default=16,
+    )
+
+    parser.add_argument(
+        "--metrics-url",
+        default="http://127.0.0.1:8000/metrics",
+    )
+    parser.add_argument(
+        "--metrics-interval",
+        type=float,
+        default=0.1,
+        help="Metrics polling interval in seconds.",
+    )
+    parser.add_argument(
+        "--output-dir",
+        default="benchmarks/results/serving",
+    )
+    parser.add_argument(
+        "--server-args",
+        default="",
+        help=(
+            "Server startup arguments recorded in config.json. "
+            "This value is metadata only."
+        ),
     )
 
     args = parser.parse_args()
@@ -285,6 +526,11 @@ def main() -> None:
                 "scheduled mode currently requires "
                 "--workload hol_blocking"
             )
+
+    if args.metrics_interval <= 0:
+        parser.error(
+            "--metrics-interval must be greater than 0"
+        )
 
     asyncio.run(main_async(args))
 

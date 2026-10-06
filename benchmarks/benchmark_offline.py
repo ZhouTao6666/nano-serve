@@ -48,9 +48,9 @@ def create_workload(
     config: dict,
 ) -> tuple[list[list[int]], list[int], str]:
     """
-    使用独立的Random对象生成可复现输入。
+    Generate reproducible inputs with an independent Random instance.
 
-    返回：
+    Returns:
         prompt_token_ids
         input_lengths
         workload_sha256
@@ -143,7 +143,7 @@ def main() -> None:
         ],
     )
 
-    # 不计入正式结果的预热请求
+    # Exclude this warmup request from measured results.
     llm.generate(
         ["Benchmark warmup"],
         SamplingParams(

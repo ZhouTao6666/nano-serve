@@ -93,7 +93,7 @@ class LLMEngine:
         return self.scheduler.abort(seq_id)
 
     def step_with_events(self):
-        # 标记 Scheduler 调度过程。
+        # Mark scheduler execution for Nsight Systems.
         if self.enable_nvtx:
             torch.cuda.nvtx.range_push("scheduler.schedule")
 
@@ -103,7 +103,7 @@ class LLMEngine:
             if self.enable_nvtx:
                 torch.cuda.nvtx.range_pop()
 
-        # 根据阶段区分 prefill 和 decode。
+        # Distinguish prefill and decode model execution.
         model_label = (
             f"model.prefill:batch={len(seqs)}"
             if is_prefill
@@ -123,7 +123,7 @@ class LLMEngine:
             if self.enable_nvtx:
                 torch.cuda.nvtx.range_pop()
 
-        # 标记 token 后处理、完成检查和 KV Cache 释放过程。
+        # Mark token postprocessing, completion checks, and KV release.
         if self.enable_nvtx:
             torch.cuda.nvtx.range_push("scheduler.postprocess")
 
@@ -133,7 +133,7 @@ class LLMEngine:
             if self.enable_nvtx:
                 torch.cuda.nvtx.range_pop()
 
-        # 从这里开始，保留原来的 events 构造代码。
+        # Build output events after postprocessing.
         events = []
         for seq, token_id in zip(seqs, token_ids):
             finish_reason = None

@@ -11,20 +11,20 @@ ResultT = TypeVar("ResultT")
 
 @dataclass(frozen=True)
 class RequestSpec:
-    # 请求在本轮 benchmark 中的编号。
+    # Request index within this benchmark run.
     request_index: int
 
-    # 可以是文本，也可以是精确长度的 token ID 列表。
+    # Either text or an exact-length list of token IDs.
     prompt: str | list[int]
 
-    # 实际输入 token 数。
+    # Exact number of input tokens.
     input_tokens: int
 
-    # 希望生成的最大输出 token 数。
+    # Maximum requested output length.
     output_tokens: int
 
-    # 相对于 benchmark 起点的计划提交时间。
-    # 主要供 hol_blocking 使用。
+    # Planned submission time relative to the benchmark start.
+    # Primarily used by the hol_blocking workload.
     scheduled_offset: float = 0.0
 
 
@@ -34,7 +34,7 @@ def make_token_prompt(
     special_token_ids: set[int],
     rng: random.Random,
 ) -> list[int]:
-    """生成长度精确、可重复且不包含特殊 token 的 prompt。"""
+    """Create a deterministic exact-length prompt without special tokens."""
 
     if length <= 0:
         raise ValueError("prompt length must be greater than 0")
@@ -78,7 +78,7 @@ def sample_request_lengths(
     workload: str,
     rng: random.Random,
 ) -> tuple[int, int]:
-    """根据 workload 类型抽取输入和输出长度。"""
+    """Sample input and output lengths for a workload type."""
 
     if workload == "chat":
         return (
@@ -93,8 +93,7 @@ def sample_request_lengths(
         )
 
     if workload == "mixed":
-        # 每个请求独立抽样。
-        # 长期来看约 80% 为 chat，20% 为 rag。
+        # Sample every request independently: about 80% chat and 20% RAG.
         if rng.random() < 0.8:
             return sample_request_lengths("chat", rng)
 
@@ -111,7 +110,7 @@ def build_workload(
     special_token_ids: set[int],
     max_model_len: int,
 ) -> list[RequestSpec]:
-    """创建一组可重复的 synthetic requests。"""
+    """Build a reproducible list of synthetic requests."""
 
     if num_requests <= 0:
         raise ValueError("num_requests must be greater than 0")
@@ -119,11 +118,11 @@ def build_workload(
     rng = random.Random(seed)
 
     if workload == "hol_blocking":
-        # 请求 0：短 prompt、长 decode。
+        # Request 0: short prompt and long decode.
         first_input_tokens = 128
         first_output_tokens = 1024
 
-        # 请求 1：0.5 秒后到达的长 prompt。
+        # Request 1: long prompt arriving 0.5 seconds later.
         second_input_tokens = 1792
         second_output_tokens = 128
 
@@ -203,7 +202,7 @@ async def run_fixed_concurrency(
     concurrency: int,
     send: Callable[[RequestSpec], Awaitable[ResultT]],
 ) -> list[ResultT]:
-    """Closed-loop：一个请求完成后 worker 才取下一个请求。"""
+    """Run closed-loop workers that replace requests after completion."""
 
     if concurrency <= 0:
         raise ValueError("concurrency must be greater than 0")
@@ -244,7 +243,7 @@ async def run_poisson(
     seed: int,
     send: Callable[[RequestSpec], Awaitable[ResultT]],
 ) -> list[ResultT]:
-    """Open-loop：请求按照 Poisson process 持续到达。"""
+    """Run open-loop arrivals following a Poisson process."""
 
     if request_rate <= 0:
         raise ValueError("request_rate must be greater than 0")
@@ -256,11 +255,11 @@ async def run_poisson(
     tasks: list[asyncio.Task[ResultT]] = []
 
     for spec in specs:
-        # expovariate 参数是每秒请求数。
+        # expovariate takes the mean request rate per second.
         interval = rng.expovariate(request_rate)
         target_offset += interval
 
-        # 使用绝对目标时间，避免多次 sleep 的误差累积。
+        # Use absolute target times to prevent cumulative sleep drift.
         target_time = start_time + target_offset
         delay = target_time - perf_counter()
 
@@ -278,7 +277,7 @@ async def run_scheduled(
     specs: list[RequestSpec],
     send: Callable[[RequestSpec], Awaitable[ResultT]],
 ) -> list[ResultT]:
-    """按照 RequestSpec.scheduled_offset 提交请求。"""
+    """Submit requests according to RequestSpec.scheduled_offset."""
 
     start_time = perf_counter()
     tasks: list[asyncio.Task[ResultT]] = []

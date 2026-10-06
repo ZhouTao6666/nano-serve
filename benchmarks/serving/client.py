@@ -8,51 +8,51 @@ import httpx
 
 @dataclass
 class RequestResult:
-    # 请求在 benchmark 中的编号。
+    # Request index within this benchmark run.
     request_index: int
 
-    # 输入 prompt 的 token 数。
+    # Number of input prompt tokens.
     input_tokens: int
 
-    # 希望服务端最多生成多少个 token。
+    # Maximum number of tokens requested from the server.
     requested_output_tokens: int
 
-    # 请求是否成功完成。
+    # Whether the request completed successfully.
     success: bool = False
 
-    # HTTP 状态码，例如 200、400、500。
+    # HTTP status code, such as 200, 400, or 500.
     status_code: int | None = None
 
-    # 请求失败时保存异常信息。
+    # Error details when the request fails.
     error: str | None = None
 
-    # 客户端开始发送请求的时刻。
+    # Time at which the client starts sending the request.
     t_arrival: float | None = None
 
-    # 客户端收到 HTTP 响应头的时刻。
+    # Time at which the client receives the response headers.
     t_response_headers: float | None = None
 
-    # 每个输出 token 到达客户端的时刻。
+    # Client-side arrival time of every output token.
     token_timestamps: list[float] = field(default_factory=list)
 
-    # 整个 SSE 流结束的时刻。
+    # Time at which the SSE stream finishes.
     t_finished: float | None = None
 
-    # 实际收到的输出 token 数。
+    # Number of output tokens actually received.
     output_tokens: int = 0
 
-    # 服务端返回的请求 ID。
+    # Request ID returned by the server.
     request_id: str | None = None
 
-    # stop、length 等结束原因。
+    # Finish reason, such as stop or length.
     finish_reason: str | None = None
 
-    # 服务端记录的 arrival、admitted 等时间点。
+    # Server-side timing fields such as arrival and admitted.
     server_timing: dict[str, Any] | None = None
 
     @property
     def ttft_ms(self) -> float | None:
-        """Time To First Token，单位为毫秒。"""
+        """Return time to first token in milliseconds."""
         if self.t_arrival is None:
             return None
 
@@ -65,7 +65,7 @@ class RequestResult:
 
     @property
     def e2e_ms(self) -> float | None:
-        """端到端请求延迟，单位为毫秒。"""
+        """Return end-to-end request latency in milliseconds."""
         if self.t_arrival is None or self.t_finished is None:
             return None
 
@@ -75,7 +75,7 @@ class RequestResult:
 
     @property
     def tpot_ms(self) -> float | None:
-        """平均每个输出 token 的生成时间，单位为毫秒。"""
+        """Return average time per output token in milliseconds."""
         if len(self.token_timestamps) <= 1:
             return None
 
@@ -90,7 +90,7 @@ class RequestResult:
 
     @property
     def itl_ms(self) -> list[float]:
-        """相邻两个输出 token 的到达间隔，单位为毫秒。"""
+        """Return inter-token latencies in milliseconds."""
         return [
             (current - previous) * 1000
             for previous, current in zip(
@@ -108,7 +108,7 @@ async def send_request(
     input_tokens: int,
     output_tokens: int,
 ) -> RequestResult:
-    """发送一个流式 completion 请求并记录时间线。"""
+    """Send one streaming completion request and record its timeline."""
 
     result = RequestResult(
         request_index=request_index,
@@ -123,10 +123,10 @@ async def send_request(
         "stream": True,
     }
 
-    # 这个时间点必须在真正发送 HTTP 请求之前记录。
+    # Record arrival immediately before starting the HTTP request.
     result.t_arrival = perf_counter()
 
-    # 用来确认是否正常收到了服务端的 [DONE]。
+    # Track whether the server terminates the stream normally.
     saw_done = False
 
     try:
@@ -138,14 +138,14 @@ async def send_request(
         ) as response:
             result.status_code = response.status_code
 
-            # 进入上下文时，HTTP 响应头已经到达。
+            # Response headers are available after entering this context.
             result.t_response_headers = perf_counter()
 
-            # 如果是 400、500 等状态码，在这里抛出异常。
+            # Raise for HTTP errors such as 400 or 500.
             response.raise_for_status()
 
             async for line in response.aiter_lines():
-                # SSE 中可能存在空行，或者其他非 data 行。
+                # Ignore blank and non-data SSE lines.
                 if not line.startswith("data: "):
                     continue
 
@@ -157,7 +157,7 @@ async def send_request(
 
                 chunk = json.loads(data)
 
-                # 如果服务端通过 SSE 返回错误信息。
+                # Handle errors delivered inside the SSE stream.
                 if "error" in chunk:
                     error = chunk["error"]
                     message = error.get(
@@ -171,8 +171,7 @@ async def send_request(
                 if not choices:
                     continue
 
-                # 只要收到了一个有效 choices chunk，
-                # 就认为一个 token 到达客户端。
+                # Every valid choices chunk represents one received token.
                 token_time = perf_counter()
 
                 result.token_timestamps.append(token_time)
@@ -183,8 +182,7 @@ async def send_request(
                 choice = choices[0]
                 finish_reason = choice.get("finish_reason")
 
-                # 前面的 chunk 一般为 None，最后一个 chunk
-                # 才会出现 stop 或 length。
+                # Usually only the last chunk contains a finish reason.
                 if finish_reason is not None:
                     result.finish_reason = finish_reason
 
@@ -194,9 +192,8 @@ async def send_request(
                     server_timing = metadata.get("server_timing")
 
                     if server_timing is not None:
-                        # 每个 token 都会返回一份时间线。
-                        # 最后一个 token 的数据最完整，
-                        # 因此可以直接不断覆盖。
+                        # The final token contains the most complete timing
+                        # information, so overwrite this on every chunk.
                         result.server_timing = server_timing
 
         result.t_finished = perf_counter()

@@ -97,10 +97,9 @@ def test_mixed_sampling():
         "mixed",
     )
 
-    # greedy请求必须选择最大logit
+    # A greedy request must select the largest logit.
     assert result[0].item() == 1
 
-    # random请求只检查合法范围
+    # For a random request, only verify the valid token range.
     assert 0 <= result[1].item() < 3
-
 

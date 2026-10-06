@@ -14,7 +14,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
 def set_seed(seed: int) -> None:
-    """设置Python、NumPy和PyTorch随机种子。"""
+    """Set Python, NumPy, and PyTorch random seeds."""
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
@@ -22,7 +22,7 @@ def set_seed(seed: int) -> None:
 
 
 def package_version(name: str) -> str | None:
-    """读取已安装Python包的版本。"""
+    """Read the installed version of a Python package."""
     try:
         return importlib.metadata.version(name)
     except importlib.metadata.PackageNotFoundError:
@@ -30,7 +30,7 @@ def package_version(name: str) -> str | None:
 
 
 def run_git_command(*args: str) -> str | None:
-    """在项目根目录执行只读Git命令。"""
+    """Run a read-only Git command in the project root."""
     try:
         return subprocess.check_output(
             ["git", *args],
@@ -43,7 +43,7 @@ def run_git_command(*args: str) -> str | None:
 
 
 def get_environment() -> dict:
-    """收集能够影响benchmark结果的环境信息。"""
+    """Collect environment details that can affect benchmark results."""
     git_status = run_git_command("status", "--porcelain")
 
     environment = {
@@ -87,7 +87,7 @@ def save_json_result(
     output_dir: str | Path,
     prefix: str,
 ) -> Path:
-    """使用时间戳保存benchmark结果。"""
+    """Save benchmark results using a timestamped filename."""
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 

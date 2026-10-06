@@ -1,7 +1,7 @@
 from nanovllm.engine.block_manager import BlockManager
 from nanovllm.engine.sequence import Sequence
-#测试命令 python -m pytest tests/test_block_manager.py -v
-#测试 block allocate 和 deallocate
+# Run with: python -m pytest tests/test_block_manager.py -v
+# Test block allocation and deallocation.
 def test_allocate_blocks():
     manager=BlockManager(
         num_blocks=8,
@@ -46,7 +46,7 @@ def test_deallocate_blocks():
     for block_id in allocated_ids:
         assert manager.blocks[block_id].ref_count==0
 
-#测试 append block,may_append() 应该在已有 block 填满、sequence 加入下一个 token 时分配新 block。
+# may_append() allocates a new block after the existing block becomes full.
 def test_append_allocates_new_block():
     manager=BlockManager(
         num_blocks=8,
@@ -62,7 +62,7 @@ def test_append_allocates_new_block():
     assert len(seq.block_table)==1
     assert len(manager.free_block_ids)==7
 
-    #模拟 decode 生成第5个token
+    # Simulate generation of the fifth token during decode.
     seq.append_token(5)
 
     assert manager.can_append(seq)
@@ -72,7 +72,7 @@ def test_append_allocates_new_block():
     assert len(manager.free_block_ids)==6
     assert seq.last_block_num_tokens==1
 
-#再验证 block 没填满时不会重复分配
+# A partially filled block must not trigger another allocation.
 def test_append_reuses_partial_block():
     manager = BlockManager(
         num_blocks=8,
@@ -95,7 +95,7 @@ def test_append_reuses_partial_block():
     assert len(seq.block_table) == num_blocks_after_first_append
     assert seq.last_block_num_tokens == 2
 
-#测试Prefix Cache,
+# Test a prefix-cache hit.
 def test_prefix_cache_hit():
     manager = BlockManager(
         num_blocks=8,
