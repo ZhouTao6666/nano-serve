@@ -15,7 +15,7 @@ from time import perf_counter
 
 class CompletionRequest(BaseModel):
     model: str | None = None
-    prompt: str
+    prompt: str | list[int]
     max_tokens: int = Field(default=64, ge=1)
     temperature: float = Field(default=1.0, ge=0)
     stream: bool = False
@@ -164,7 +164,26 @@ def create_app(
     @app.post("/v1/completions")
     async def completions(body: CompletionRequest):
         server_arrival_time = perf_counter()
-        prompt_token_ids = tokenizer.encode(body.prompt)
+
+        if isinstance(body.prompt, str):
+            prompt_token_ids = tokenizer.encode(body.prompt)
+        else:
+            prompt_token_ids = body.prompt
+
+            invalid_token_ids = [
+                token_id
+                for token_id in prompt_token_ids
+                if token_id < 0 or token_id >= len(tokenizer)
+            ]
+
+            if invalid_token_ids:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        "prompt contains invalid token IDs; "
+                        f"first invalid token ID: {invalid_token_ids[0]}"
+                    ),
+                )
 
         if not prompt_token_ids:
             raise HTTPException(

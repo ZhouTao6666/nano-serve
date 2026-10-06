@@ -93,7 +93,7 @@ class LLMEngine:
         return self.scheduler.abort(seq_id)
 
     def step_with_events(self):
-        # ±ê¼Ç Scheduler µ÷¶È¹ı³Ì¡£
+        # æ ‡è®° Scheduler è°ƒåº¦è¿‡ç¨‹ã€‚
         if self.enable_nvtx:
             torch.cuda.nvtx.range_push("scheduler.schedule")
 
@@ -103,7 +103,7 @@ class LLMEngine:
             if self.enable_nvtx:
                 torch.cuda.nvtx.range_pop()
 
-        # ¸ù¾İ½×¶ÎÇø·Ö prefill ºÍ decode¡£
+        # æ ¹æ®é˜¶æ®µåŒºåˆ† prefill å’Œ decodeã€‚
         model_label = (
             f"model.prefill:batch={len(seqs)}"
             if is_prefill
@@ -123,7 +123,7 @@ class LLMEngine:
             if self.enable_nvtx:
                 torch.cuda.nvtx.range_pop()
 
-        # ±ê¼Ç token ºó´¦Àí¡¢Íê³É¼ì²éºÍ KV Cache ÊÍ·Å¹ı³Ì¡£
+        # æ ‡è®° token åå¤„ç†ã€å®Œæˆæ£€æŸ¥å’Œ KV Cache é‡Šæ”¾è¿‡ç¨‹ã€‚
         if self.enable_nvtx:
             torch.cuda.nvtx.range_push("scheduler.postprocess")
 
@@ -133,7 +133,7 @@ class LLMEngine:
             if self.enable_nvtx:
                 torch.cuda.nvtx.range_pop()
 
-        # ´ÓÕâÀï¿ªÊ¼£¬±£ÁôÔ­À´µÄ events ¹¹Ôì´úÂë¡£
+        # ä»è¿™é‡Œå¼€å§‹ï¼Œä¿ç•™åŸæ¥çš„ events æ„é€ ä»£ç ã€‚
         events = []
         for seq, token_id in zip(seqs, token_ids):
             finish_reason = None

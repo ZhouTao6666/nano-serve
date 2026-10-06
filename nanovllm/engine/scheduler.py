@@ -50,7 +50,7 @@ class Scheduler:
         )
 
     def abort(self, seq_id: int) -> bool:
-        # ÇëÇó»¹ÔÚµÈ´ı¶ÓÁĞÖĞ£¬ÉĞÎ´·ÖÅä KV Cache¡£
+        # è¯·æ±‚è¿˜åœ¨ç­‰å¾…é˜Ÿåˆ—ä¸­ï¼Œå°šæœªåˆ†é… KV Cacheã€‚
         for seq in self.waiting:
             if seq.seq_id == seq_id:
                 self.waiting.remove(seq)
@@ -60,7 +60,7 @@ class Scheduler:
                 self._update_peaks()
                 return True
 
-        # ÇëÇóÕıÔÚÔËĞĞ£¬ĞèÒª¶îÍâÊÍ·Å KV Cache¡£
+        # è¯·æ±‚æ­£åœ¨è¿è¡Œï¼Œéœ€è¦é¢å¤–é‡Šæ”¾ KV Cacheã€‚
         for seq in self.running:
             if seq.seq_id == seq_id:
                 self.running.remove(seq)
@@ -71,7 +71,7 @@ class Scheduler:
                 self._update_peaks()
                 return True
 
-        # Ã»ÕÒµ½ÇëÇó£¬²»Ó¦¸Ã¼ÆÈë abort¡£
+        # æ²¡æ‰¾åˆ°è¯·æ±‚ï¼Œä¸åº”è¯¥è®¡å…¥ abortã€‚
         return False
 
     def schedule(self) -> tuple[list[Sequence], bool]:
@@ -90,8 +90,8 @@ class Scheduler:
             num_seqs += 1
             self.block_manager.allocate(seq)
 
-            # allocate() Ö´ĞĞºó£¬num_cached_tokens ²ÅÊÇ×¼È·µÄ¡£
-            # Ò»¸öÇëÇóÖ»Í³¼ÆµÚÒ»´Î allocate£¬±ÜÃâ preemption ºóÖØ¸´Í³¼Æ¡£
+            # allocate() æ‰§è¡Œåï¼Œnum_cached_tokens æ‰æ˜¯å‡†ç¡®çš„ã€‚
+            # ä¸€ä¸ªè¯·æ±‚åªç»Ÿè®¡ç¬¬ä¸€æ¬¡ allocateï¼Œé¿å… preemption åé‡å¤ç»Ÿè®¡ã€‚
             if not seq.prefix_cache_accounted:
                 self.prefix_cache_hit_tokens += seq.num_cached_tokens
                 self.prefix_cache_prompt_tokens += seq.num_prompt_tokens
@@ -121,7 +121,7 @@ class Scheduler:
                 self.block_manager.may_append(seq)
                 scheduled_seqs.append(seq)
 
-                # may_append() ¿ÉÄÜÎª decode ĞÂ·ÖÅäÒ»¸ö KV block¡£
+                # may_append() å¯èƒ½ä¸º decode æ–°åˆ†é…ä¸€ä¸ª KV blockã€‚
                 self._update_peaks()
 
         assert scheduled_seqs

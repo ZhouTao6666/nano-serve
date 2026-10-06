@@ -1,7 +1,7 @@
 from nanovllm.engine.block_manager import BlockManager
 from nanovllm.engine.sequence import Sequence
-#²âÊÔÃüÁî python -m pytest tests/test_block_manager.py -v
-#²âÊÔ block allocate ºÍ deallocate
+#æµ‹è¯•å‘½ä»¤ python -m pytest tests/test_block_manager.py -v
+#æµ‹è¯• block allocate å’Œ deallocate
 def test_allocate_blocks():
     manager=BlockManager(
         num_blocks=8,
@@ -46,7 +46,7 @@ def test_deallocate_blocks():
     for block_id in allocated_ids:
         assert manager.blocks[block_id].ref_count==0
 
-#²âÊÔ append block,may_append() Ó¦¸ÃÔÚÒÑÓĞ block ÌîÂú¡¢sequence ¼ÓÈëÏÂÒ»¸ö token Ê±·ÖÅäĞÂ block¡£
+#æµ‹è¯• append block,may_append() åº”è¯¥åœ¨å·²æœ‰ block å¡«æ»¡ã€sequence åŠ å…¥ä¸‹ä¸€ä¸ª token æ—¶åˆ†é…æ–° blockã€‚
 def test_append_allocates_new_block():
     manager=BlockManager(
         num_blocks=8,
@@ -62,7 +62,7 @@ def test_append_allocates_new_block():
     assert len(seq.block_table)==1
     assert len(manager.free_block_ids)==7
 
-    #Ä£Äâ decode Éú³ÉµÚ5¸ötoken
+    #æ¨¡æ‹Ÿ decode ç”Ÿæˆç¬¬5ä¸ªtoken
     seq.append_token(5)
 
     assert manager.can_append(seq)
@@ -72,7 +72,7 @@ def test_append_allocates_new_block():
     assert len(manager.free_block_ids)==6
     assert seq.last_block_num_tokens==1
 
-#ÔÙÑéÖ¤ block Ã»ÌîÂúÊ±²»»áÖØ¸´·ÖÅä
+#å†éªŒè¯ block æ²¡å¡«æ»¡æ—¶ä¸ä¼šé‡å¤åˆ†é…
 def test_append_reuses_partial_block():
     manager = BlockManager(
         num_blocks=8,
@@ -95,7 +95,7 @@ def test_append_reuses_partial_block():
     assert len(seq.block_table) == num_blocks_after_first_append
     assert seq.last_block_num_tokens == 2
 
-#²âÊÔPrefix Cache,
+#æµ‹è¯•Prefix Cache,
 def test_prefix_cache_hit():
     manager = BlockManager(
         num_blocks=8,

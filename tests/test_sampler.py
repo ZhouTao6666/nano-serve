@@ -97,10 +97,10 @@ def test_mixed_sampling():
         "mixed",
     )
 
-    # greedyÇëÇó±ØĞëÑ¡Ôñ×î´ólogit
+    # greedyè¯·æ±‚å¿…é¡»é€‰æ‹©æœ€å¤§logit
     assert result[0].item() == 1
 
-    # randomÇëÇóÖ»¼ì²éºÏ·¨·¶Î§
+    # randomè¯·æ±‚åªæ£€æŸ¥åˆæ³•èŒƒå›´
     assert 0 <= result[1].item() < 3
 
 

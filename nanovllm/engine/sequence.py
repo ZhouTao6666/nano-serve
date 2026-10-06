@@ -44,8 +44,8 @@ class Sequence:
         self.num_prompt_tokens = len(token_ids)
         self.num_cached_tokens = 0
         self.block_table = []
-        # Prefix Cache Ö¸±êÊÇ·ñÒÑ¾­Í³¼Æ¹ı¡£
-        # ÇÀÕ¼ºóÇëÇó¿ÉÄÜÖØĞÂ allocate£¬µ«²»ÄÜÖØ¸´¼ÆÊı¡£
+        # Prefix Cache æŒ‡æ ‡æ˜¯å¦å·²ç»ç»Ÿè®¡è¿‡ã€‚
+        # æŠ¢å åè¯·æ±‚å¯èƒ½é‡æ–° allocateï¼Œä½†ä¸èƒ½é‡å¤è®¡æ•°ã€‚
         self.prefix_cache_accounted = False
         self.temperature = sampling_params.temperature
         self.max_tokens = sampling_params.max_tokens
