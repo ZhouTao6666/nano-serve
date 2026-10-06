@@ -107,6 +107,7 @@ async def send_request(
     prompt: str | list[int],
     input_tokens: int,
     output_tokens: int,
+    ignore_eos: bool = False,
 ) -> RequestResult:
     """Send one streaming completion request and record its timeline."""
 
@@ -120,6 +121,7 @@ async def send_request(
         "prompt": prompt,
         "temperature": 0,
         "max_tokens": output_tokens,
+        "ignore_eos": ignore_eos,
         "stream": True,
     }
 

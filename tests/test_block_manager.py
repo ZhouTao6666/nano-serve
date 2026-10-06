@@ -142,3 +142,30 @@ def test_prefix_cache_miss():
     manager.allocate(second)
 
     assert second.num_cached_tokens == 0
+
+
+def test_full_prompt_cache_hit_recomputes_last_block():
+    manager = BlockManager(
+        num_blocks=8,
+        block_size=4,
+    )
+
+    first = Sequence(
+        [1, 2, 3, 4, 5, 6, 7, 8],
+        block_size=4,
+    )
+    manager.allocate(first)
+    first_prefix_block_id = first.block_table[0]
+    first_last_block_id = first.block_table[1]
+    manager.deallocate(first)
+
+    second = Sequence(
+        [1, 2, 3, 4, 5, 6, 7, 8],
+        block_size=4,
+    )
+    manager.allocate(second)
+
+    assert second.num_cached_tokens == 4
+    assert second.block_table[0] == first_prefix_block_id
+    assert second.block_table[1] != first_last_block_id
+    assert second.num_cached_tokens < second.num_prompt_tokens

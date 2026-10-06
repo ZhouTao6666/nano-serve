@@ -120,11 +120,11 @@ def build_workload(
     if workload == "hol_blocking":
         # Request 0: short prompt and long decode.
         first_input_tokens = 128
-        first_output_tokens = 1024
+        first_output_tokens = 512
 
         # Request 1: long prompt arriving 0.5 seconds later.
         second_input_tokens = 1792
-        second_output_tokens = 128
+        second_output_tokens = 32
 
         validate_lengths(
             first_input_tokens,

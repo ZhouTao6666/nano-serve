@@ -236,6 +236,7 @@ async def main_async(
                     prompt=args.prompt,
                     input_tokens=len(input_token_ids),
                     output_tokens=args.max_tokens,
+                    ignore_eos=args.ignore_eos,
                 )
 
                 results = [result]
@@ -277,6 +278,7 @@ async def main_async(
                         prompt=spec.prompt,
                         input_tokens=spec.input_tokens,
                         output_tokens=spec.output_tokens,
+                        ignore_eos=args.ignore_eos,
                     )
 
                 if args.mode == "fixed-concurrency":
@@ -369,6 +371,7 @@ async def main_async(
             ),
             "seed": args.seed,
             "max_model_len": args.max_model_len,
+            "ignore_eos": args.ignore_eos,
             "metrics_interval": args.metrics_interval,
         },
         "workload": {
@@ -475,6 +478,15 @@ def main() -> None:
         "--max-tokens",
         type=int,
         default=16,
+    )
+    parser.add_argument(
+        "--ignore-eos",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Generate exactly max_tokens for controlled workloads. "
+            "Use --no-ignore-eos for natural EOS termination."
+        ),
     )
 
     parser.add_argument(

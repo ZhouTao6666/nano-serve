@@ -66,6 +66,15 @@ class BlockManager:
             block_id = self.hash_to_block_id.get(h, -1)
             if block_id == -1 or self.blocks[block_id].token_ids != token_ids:
                 cache_miss = True
+
+            # A prefill must process at least one token to produce logits for
+            # sampling. If the entire prompt consists of cached full blocks,
+            # recompute its last block instead of launching attention with a
+            # zero-length query.
+            is_last_prompt_block = i == seq.num_blocks - 1
+            if not cache_miss and is_last_prompt_block:
+                cache_miss = True
+
             if cache_miss:
                 block_id = self.free_block_ids[0]
                 block = self._allocate_block(block_id)

@@ -18,6 +18,7 @@ class CompletionRequest(BaseModel):
     prompt: str | list[int]
     max_tokens: int = Field(default=64, ge=1)
     temperature: float = Field(default=1.0, ge=0)
+    ignore_eos: bool = False
     stream: bool = False
 
 
@@ -205,7 +206,7 @@ def create_app(
         sampling_params = SamplingParams(
             temperature=body.temperature,
             max_tokens=body.max_tokens,
-            ignore_eos=False,
+            ignore_eos=body.ignore_eos,
         )
 
         try:
