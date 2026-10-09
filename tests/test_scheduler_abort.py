@@ -43,10 +43,18 @@ def test_abort_running_sequence_releases_blocks():
 
     scheduler.add(seq)
 
-    scheduled, is_prefill = scheduler.schedule()
+    output = scheduler.schedule()
 
-    assert is_prefill is True
-    assert scheduled == [seq]
+    assert output.decode_seqs == []
+    assert len(output.prefill_work) == 1
+    assert output.prefill_work[0].seq is seq
+    assert output.prefill_work[0].token_start == 0
+    assert output.prefill_work[0].token_end == 5
+    assert output.num_decode_tokens == 0
+    assert output.num_prefill_tokens == 5
+    assert output.num_scheduled_tokens == 5
+
+
     assert seq.status == SequenceStatus.RUNNING
     assert len(scheduler.block_manager.used_block_ids) == 2
 

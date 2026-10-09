@@ -98,10 +98,26 @@ class LLMEngine:
             torch.cuda.nvtx.range_push("scheduler.schedule")
 
         try:
-            seqs, is_prefill = self.scheduler.schedule()
+            scheduler_output = self.scheduler.schedule()
         finally:
             if self.enable_nvtx:
                 torch.cuda.nvtx.range_pop()
+
+        if scheduler_output.prefill_work:
+            # The legacy scheduler still returns either prefill
+            # work or decode work, never both in the same step.
+            assert not scheduler_output.decode_seqs
+
+            seqs = [
+                work.seq
+                for work in scheduler_output.prefill_work
+            ]
+            is_prefill = True
+        else:
+            assert scheduler_output.decode_seqs
+
+            seqs = scheduler_output.decode_seqs
+            is_prefill = False
 
         # Distinguish prefill and decode model execution.
         model_label = (

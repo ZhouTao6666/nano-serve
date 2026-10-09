@@ -1,9 +1,36 @@
 from collections import deque
+from dataclasses import dataclass
 
 from nanovllm.config import Config
 from nanovllm.engine.sequence import Sequence, SequenceStatus
 from nanovllm.engine.block_manager import BlockManager
 from time import perf_counter
+
+@dataclass(frozen=True)
+class PrefillWork:
+    seq:Sequence
+    token_start: int
+    token_end: int
+
+    @property
+    def num_tokens(self) -> int:
+        return self.token_end-self.token_start
+
+@dataclass
+class SchedulerOutput:
+    decode_seqs: list[Sequence]
+    prefill_work: list[PrefillWork]
+    num_decode_tokens: int
+    num_prefill_tokens: int
+
+    @property
+    def num_scheduled_tokens(self) -> int:
+        return (
+            self.num_decode_tokens
+            + self.num_prefill_tokens
+        )
+
+
 
 class Scheduler:
 
@@ -74,42 +101,80 @@ class Scheduler:
         # Do not count an abort when no matching request exists.
         return False
 
-    def schedule(self) -> tuple[list[Sequence], bool]:
-        # prefill
-        scheduled_seqs = []
+    def schedule(self) -> SchedulerOutput:
+        # Preserve the legacy prefill-first policy for now.
+        scheduled_seqs: list[Sequence] = []
         num_seqs = 0
         num_batched_tokens = 0
-        while self.waiting and num_seqs < self.max_num_seqs:
+
+        while (
+            self.waiting
+            and num_seqs < self.max_num_seqs
+        ):
             seq = self.waiting[0]
-            if num_batched_tokens + len(seq) > self.max_num_batched_tokens or not self.block_manager.can_allocate(seq):
+
+            if (
+                num_batched_tokens + len(seq)
+                > self.max_num_batched_tokens
+                or not self.block_manager.can_allocate(seq)
+            ):
                 break
 
             if seq.first_scheduled_time is None:
                 seq.first_scheduled_time = perf_counter()
-            
+
             num_seqs += 1
             self.block_manager.allocate(seq)
 
-            # num_cached_tokens is valid only after allocate(). Account for
-            # each request once to avoid double counting after preemption.
+            # num_cached_tokens is valid only after allocate().
+            # Account for each request once to avoid double
+            # counting after preemption.
             if not seq.prefix_cache_accounted:
-                self.prefix_cache_hit_tokens += seq.num_cached_tokens
-                self.prefix_cache_prompt_tokens += seq.num_prompt_tokens
+                self.prefix_cache_hit_tokens += (
+                    seq.num_cached_tokens
+                )
+                self.prefix_cache_prompt_tokens += (
+                    seq.num_prompt_tokens
+                )
                 seq.prefix_cache_accounted = True
 
-            num_batched_tokens += len(seq) - seq.num_cached_tokens
+            num_batched_tokens += (
+                len(seq) - seq.num_cached_tokens
+            )
 
             seq.status = SequenceStatus.RUNNING
             self.waiting.popleft()
             self.running.append(seq)
             scheduled_seqs.append(seq)
             self._update_peaks()
-        if scheduled_seqs:
-            return scheduled_seqs, True
 
-        # decode
-        while self.running and num_seqs < self.max_num_seqs:
+        if scheduled_seqs:
+            prefill_work = [
+                PrefillWork(
+                    seq=seq,
+                    token_start=seq.num_cached_tokens,
+                    token_end=seq.num_prompt_tokens,
+                )
+                for seq in scheduled_seqs
+            ]
+
+            return SchedulerOutput(
+                decode_seqs=[],
+                prefill_work=prefill_work,
+                num_decode_tokens=0,
+                num_prefill_tokens=sum(
+                    work.num_tokens
+                    for work in prefill_work
+                ),
+            )
+
+        # Preserve the legacy decode path.
+        while (
+            self.running
+            and num_seqs < self.max_num_seqs
+        ):
             seq = self.running.popleft()
+
             while not self.block_manager.can_append(seq):
                 if self.running:
                     self.preempt(self.running.pop())
@@ -121,12 +186,22 @@ class Scheduler:
                 self.block_manager.may_append(seq)
                 scheduled_seqs.append(seq)
 
-                # may_append() may allocate a new block for decode.
+                # may_append() may allocate a new block for
+                # decode.
                 self._update_peaks()
 
         assert scheduled_seqs
-        self.running.extendleft(reversed(scheduled_seqs))
-        return scheduled_seqs, False
+
+        self.running.extendleft(
+            reversed(scheduled_seqs)
+        )
+
+        return SchedulerOutput(
+            decode_seqs=scheduled_seqs,
+            prefill_work=[],
+            num_decode_tokens=len(scheduled_seqs),
+            num_prefill_tokens=0,
+        )
 
     def preempt(self, seq: Sequence):
         seq.status = SequenceStatus.WAITING

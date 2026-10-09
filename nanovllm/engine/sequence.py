@@ -44,7 +44,7 @@ class Sequence:
         self.num_prompt_tokens = len(token_ids)
         self.num_cached_tokens = 0
         # Number of tokens that have completed a model forward and whose
-        # KV cache entries are vaild.
+        # KV cache entries are valid.
         self.num_computed_tokens = 0
         self.block_table = []
         # Track whether prefix-cache metrics were already counted. A
