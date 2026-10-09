@@ -43,6 +43,9 @@ class Sequence:
         self.num_tokens = len(self.token_ids)
         self.num_prompt_tokens = len(token_ids)
         self.num_cached_tokens = 0
+        # Number of tokens that have completed a model forward and whose
+        # KV cache entries are vaild.
+        self.num_computed_tokens = 0
         self.block_table = []
         # Track whether prefix-cache metrics were already counted. A
         # preempted sequence may be allocated again but must not be recounted.
@@ -72,6 +75,24 @@ class Sequence:
     @property
     def completion_token_ids(self):
         return self.token_ids[self.num_prompt_tokens:]
+    
+    @property
+    def remaining_prefill_tokens(self) -> int:
+        return max(
+            self.num_prompt_tokens-self.num_computed_tokens,
+            0,
+        )
+
+    @property
+    def is_prefilling(self) -> bool:
+        return(
+            self.num_computed_tokens
+            < self.num_prompt_tokens
+        )
+
+    @property
+    def is_decoding(self) -> bool:
+        return not self.is_prefilling
 
     @property
     def num_cached_blocks(self):
@@ -96,6 +117,25 @@ class Sequence:
         assert 0 <= i < self.num_blocks
         return self.token_ids[i*self.block_size: (i+1)*self.block_size]
 
+    def advance_computed_tokens(self, num_tokens: int) -> None:
+        if num_tokens <= 0:
+            raise ValueError(
+                "num_tokens must be greater than 0"
+            )
+
+        new_num_computed_tokens = (
+            self.num_computed_tokens + num_tokens
+        )
+
+        if new_num_computed_tokens > self.num_tokens:
+            raise ValueError(
+                "num_computed_tokens cannot exceed "
+                f"num_tokens: {new_num_computed_tokens} "
+                f"> {self.num_tokens}"
+            )
+
+        self.num_computed_tokens = new_num_computed_tokens
+
     def append_token(self, token_id: int):
         self.token_ids.append(token_id)
         self.last_token = token_id
@@ -112,6 +152,7 @@ class Sequence:
             self.num_tokens,
             self.num_prompt_tokens,
             self.num_cached_tokens,
+            self.num_computed_tokens,
             self.block_table,
             self.block_size,
             token_state,
@@ -122,6 +163,7 @@ class Sequence:
             self.num_tokens,
             self.num_prompt_tokens,
             self.num_cached_tokens,
+            self.num_computed_tokens,
             self.block_table,
             self.block_size,
             token_state,
