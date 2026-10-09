@@ -37,6 +37,10 @@ class Scheduler:
     def __init__(self, config: Config):
         self.max_num_seqs = config.max_num_seqs
         self.max_num_batched_tokens = config.max_num_batched_tokens
+        self.enable_chunked_prefill = (
+            config.enable_chunked_prefill
+        )
+        self.prefill_chunk_size = config.prefill_chunk_size
         self.eos = config.eos
         self.block_manager = BlockManager(config.num_kvcache_blocks, config.kvcache_block_size)
         self.waiting: deque[Sequence] = deque()

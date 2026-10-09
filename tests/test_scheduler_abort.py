@@ -8,6 +8,8 @@ def make_scheduler() -> Scheduler:
     config = SimpleNamespace(
         max_num_seqs=8,
         max_num_batched_tokens=128,
+        enable_chunked_prefill=False,
+        prefill_chunk_size=256,
         eos=0,
         num_kvcache_blocks=8,
         kvcache_block_size=4,

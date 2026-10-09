@@ -292,7 +292,31 @@ def main():
         action="store_true",
     )
 
+    parser.add_argument(
+        "--enable-chunked-prefill",
+        action="store_true",
+        help=(
+            "Enable chunked prefill scheduling. "
+            "The feature remains inactive until the chunked "
+            "scheduler path is implemented."
+        ),
+    )
+    parser.add_argument(
+        "--prefill-chunk-size",
+        type=int,
+        default=256,
+        help=(
+            "Maximum number of prompt tokens assigned to one "
+            "request in a prefill chunk."
+        ),
+    )
+
     args = parser.parse_args()
+
+    if args.prefill_chunk_size <= 0:
+        parser.error(
+            "--prefill-chunk-size must be greater than 0"
+        )
 
     app = create_app(
         model_path=args.model,
@@ -301,6 +325,10 @@ def main():
         max_num_batched_tokens=args.max_num_batched_tokens,
         enforce_eager=args.enforce_eager,
         enable_nvtx=args.enable_nvtx,
+        enable_chunked_prefill=(
+            args.enable_chunked_prefill
+        ),
+        prefill_chunk_size=args.prefill_chunk_size,
         tensor_parallel_size=1,
     )
 

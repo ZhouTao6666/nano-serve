@@ -207,6 +207,19 @@ class AsyncLLMEngine:
                 "engine_running": False,
                 "engine_error": self.failure_message,
 
+                "enable_chunked_prefill": bool(
+                    self.engine_kwargs.get(
+                        "enable_chunked_prefill",
+                        False,
+                    )
+                ),
+                "prefill_chunk_size": int(
+                    self.engine_kwargs.get(
+                        "prefill_chunk_size",
+                        256,
+                    )
+                ),
+
                 "waiting_requests": 0,
                 "running_requests": 0,
 
@@ -503,6 +516,13 @@ class AsyncLLMEngine:
             metrics = {
                 "engine_running": True,
                 "engine_error": None,
+
+                "enable_chunked_prefill": (
+                    scheduler.enable_chunked_prefill
+                ),
+                "prefill_chunk_size": (
+                    scheduler.prefill_chunk_size
+                ),
 
                 "waiting_requests": len(scheduler.waiting),
                 "running_requests": len(scheduler.running),

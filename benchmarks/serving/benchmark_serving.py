@@ -344,6 +344,15 @@ async def main_async(
         run_label=run_label,
     )
 
+    server_metrics = next(
+        (
+            sample
+            for sample in reversed(metrics_samples)
+            if "enable_chunked_prefill" in sample
+        ),
+        {},
+    )
+
     config = {
         "created_at": datetime.now().astimezone().isoformat(),
         "git": get_git_info(repo_root),
@@ -390,6 +399,16 @@ async def main_async(
         },
         "server": {
             "startup_args": args.server_args,
+            "enable_chunked_prefill": (
+                server_metrics.get(
+                    "enable_chunked_prefill"
+                )
+            ),
+            "prefill_chunk_size": (
+                server_metrics.get(
+                    "prefill_chunk_size"
+                )
+            ),
         },
     }
 
