@@ -56,39 +56,126 @@ class BlockManager:
     def can_allocate(self, seq: Sequence) -> bool:
         return len(self.free_block_ids) >= seq.num_blocks
 
-    def allocate(self, seq: Sequence):
+    def allocate(
+        self,
+        seq: Sequence,
+        publish_new_blocks: bool = True,
+    ):
         assert not seq.block_table
         h = -1
         cache_miss = False
         for i in range(seq.num_blocks):
             token_ids = seq.block(i)
-            h = self.compute_hash(token_ids, h) if len(token_ids) == self.block_size else -1
-            block_id = self.hash_to_block_id.get(h, -1)
-            if block_id == -1 or self.blocks[block_id].token_ids != token_ids:
+            h = (
+                self.compute_hash(token_ids, h)
+                if len(token_ids) == self.block_size
+                else -1
+            )
+            block_id = self.hash_to_block_id.get(
+                h,
+                -1,
+            )
+            if (
+                block_id == -1
+                or self.blocks[block_id].token_ids
+                != token_ids
+            ):
                 cache_miss = True
-
-            # A prefill must process at least one token to produce logits for
-            # sampling. If the entire prompt consists of cached full blocks,
-            # recompute its last block instead of launching attention with a
-            # zero-length query.
-            is_last_prompt_block = i == seq.num_blocks - 1
-            if not cache_miss and is_last_prompt_block:
+            # 即使命中了整个 prompt，也必须重算最后一个
+            # block，以产生用于采样的 logits。
+            is_last_prompt_block = (
+                i == seq.num_blocks - 1
+            )
+            if (
+                not cache_miss
+                and is_last_prompt_block
+            ):
                 cache_miss = True
-
             if cache_miss:
                 block_id = self.free_block_ids[0]
-                block = self._allocate_block(block_id)
+                block = self._allocate_block(
+                    block_id
+                )
+                # Legacy 模式保持原来的行为。
+                # Chunked 模式传 False，等待 forward
+                # 真正完成后再发布。
+                if (
+                    publish_new_blocks
+                    and h != -1
+                ):
+                    block.update(h, token_ids)
+                    self.hash_to_block_id[h] = (
+                        block_id
+                    )
             else:
-                seq.num_cached_tokens += self.block_size
+                seq.num_cached_tokens += (
+                    self.block_size
+                )
                 if block_id in self.used_block_ids:
                     block = self.blocks[block_id]
                     block.ref_count += 1
                 else:
-                    block = self._allocate_block(block_id)
-            if h != -1:
+                    block = self._allocate_block(
+                        block_id
+                    )
+                # _allocate_block() 会 reset block，
+                # 因此重新恢复已经命中的缓存信息。
                 block.update(h, token_ids)
-                self.hash_to_block_id[h] = block_id
+                self.hash_to_block_id[h] = (
+                    block_id
+                )
             seq.block_table.append(block_id)
+
+    def publish_computed_blocks(
+        self,
+        seq: Sequence,
+    ) -> None:
+        num_computed_blocks = (
+            seq.num_computed_tokens
+            // self.block_size
+        )
+
+        assert (
+            num_computed_blocks
+            <= len(seq.block_table)
+        )
+
+        prefix_hash = -1
+
+        for block_index in range(
+            num_computed_blocks
+        ):
+            token_ids = seq.block(block_index)
+
+            assert (
+                len(token_ids)
+                == self.block_size
+            )
+
+            block_hash = self.compute_hash(
+                token_ids,
+                prefix_hash,
+            )
+
+            block_id = seq.block_table[
+                block_index
+            ]
+            block = self.blocks[block_id]
+
+            if block.hash == -1:
+                block.update(
+                    block_hash,
+                    token_ids,
+                )
+            else:
+                assert block.hash == block_hash
+                assert block.token_ids == token_ids
+
+            self.hash_to_block_id[
+                block_hash
+            ] = block_id
+
+            prefix_hash = block_hash
 
     def deallocate(self, seq: Sequence):
         for block_id in reversed(seq.block_table):
@@ -102,7 +189,11 @@ class BlockManager:
     def can_append(self, seq: Sequence) -> bool:
         return len(self.free_block_ids) >= (len(seq) % self.block_size == 1)
 
-    def may_append(self, seq: Sequence):
+    def may_append(
+        self,
+        seq: Sequence,
+        publish_completed_block: bool = True,
+    ):
         block_table = seq.block_table
         last_block = self.blocks[block_table[-1]]
         if len(seq) % self.block_size == 1:
@@ -112,10 +203,24 @@ class BlockManager:
             block_table.append(block_id)
         elif len(seq) % self.block_size == 0:
             assert last_block.hash == -1
-            token_ids = seq.block(seq.num_blocks-1)
-            prefix = self.blocks[block_table[-2]].hash if len(block_table) > 1 else -1
-            h = self.compute_hash(token_ids, prefix)
-            last_block.update(h, token_ids)
-            self.hash_to_block_id[h] = last_block.block_id
+            if publish_completed_block:
+                token_ids = seq.block(
+                    seq.num_blocks - 1
+                )
+                prefix = (
+                    self.blocks[
+                        block_table[-2]
+                    ].hash
+                    if len(block_table) > 1
+                    else -1
+                )
+                h = self.compute_hash(
+                    token_ids,
+                    prefix,
+                )
+                last_block.update(h, token_ids)
+                self.hash_to_block_id[h] = (
+                    last_block.block_id
+                )
         else:
             assert last_block.hash == -1

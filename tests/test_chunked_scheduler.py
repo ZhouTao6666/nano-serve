@@ -223,3 +223,28 @@ def test_short_prompt_can_finish_before_long_prompt():
 
     assert short_prompt.is_prefilling is False
     assert short_prompt.remaining_prefill_tokens == 0
+
+def test_chunked_admission_does_not_publish_uncomputed_blocks():
+    scheduler = make_scheduler(
+        max_num_batched_tokens=4,
+        prefill_chunk_size=4,
+    )
+
+    seq = Sequence(
+        list(range(8)),
+        block_size=4,
+    )
+
+    scheduler.add(seq)
+    output = scheduler.schedule()
+
+    assert len(output.prefill_work) == 1
+    assert len(seq.block_table) == 2
+
+    assert all(
+        scheduler.block_manager.blocks[
+            block_id
+        ].hash
+        == -1
+        for block_id in seq.block_table
+    )

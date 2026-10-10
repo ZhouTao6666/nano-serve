@@ -169,3 +169,157 @@ def test_full_prompt_cache_hit_recomputes_last_block():
     assert second.block_table[0] == first_prefix_block_id
     assert second.block_table[1] != first_last_block_id
     assert second.num_cached_tokens < second.num_prompt_tokens
+
+def test_publish_only_computed_full_blocks():
+    manager = BlockManager(
+        num_blocks=8,
+        block_size=4,
+    )
+
+    first = Sequence(
+        list(range(10)),
+        block_size=4,
+    )
+
+    manager.allocate(
+        first,
+        publish_new_blocks=False,
+    )
+
+    first_block_ids = list(
+        first.block_table
+    )
+
+    assert all(
+        manager.blocks[block_id].hash == -1
+        for block_id in first_block_ids
+    )
+
+    # 3 个 token 尚未组成完整 block。
+    first.advance_computed_tokens(3)
+    manager.publish_computed_blocks(first)
+
+    assert all(
+        manager.blocks[block_id].hash == -1
+        for block_id in first_block_ids
+    )
+
+    # 第 4 个 token 完成后，第一个 block
+    # 才能进入 Prefix Cache。
+    first.advance_computed_tokens(1)
+    manager.publish_computed_blocks(first)
+
+    assert (
+        manager.blocks[
+            first_block_ids[0]
+        ].hash
+        != -1
+    )
+    assert (
+        manager.blocks[
+            first_block_ids[1]
+        ].hash
+        == -1
+    )
+    assert (
+        manager.blocks[
+            first_block_ids[2]
+        ].hash
+        == -1
+    )
+
+    # 再完成 4 个 token，第二个 block
+    # 才能被发布。
+    first.advance_computed_tokens(4)
+    manager.publish_computed_blocks(first)
+
+    assert (
+        manager.blocks[
+            first_block_ids[1]
+        ].hash
+        != -1
+    )
+    assert (
+        manager.blocks[
+            first_block_ids[2]
+        ].hash
+        == -1
+    )
+
+    # 重复发布必须是安全的。
+    manager.publish_computed_blocks(first)
+
+    manager.deallocate(first)
+
+    second = Sequence(
+        [
+            0, 1, 2, 3,
+            4, 5, 6, 7,
+            90, 91,
+        ],
+        block_size=4,
+    )
+
+    manager.allocate(
+        second,
+        publish_new_blocks=False,
+    )
+
+    assert second.num_cached_tokens == 8
+    assert (
+        second.block_table[0]
+        == first_block_ids[0]
+    )
+    assert (
+        second.block_table[1]
+        == first_block_ids[1]
+    )
+
+def test_deferred_decode_block_publication():
+    manager = BlockManager(
+        num_blocks=8,
+        block_size=4,
+    )
+
+    seq = Sequence(
+        [1, 2, 3],
+        block_size=4,
+    )
+
+    manager.allocate(
+        seq,
+        publish_new_blocks=False,
+    )
+
+    # 先完成三个 prompt token。
+    seq.advance_computed_tokens(3)
+    manager.publish_computed_blocks(seq)
+
+    block_id = seq.block_table[0]
+
+    assert (
+        manager.blocks[block_id].hash
+        == -1
+    )
+
+    # append 的 token 尚未执行 decode forward。
+    seq.append_token(4)
+
+    manager.may_append(
+        seq,
+        publish_completed_block=False,
+    )
+
+    assert (
+        manager.blocks[block_id].hash
+        == -1
+    )
+
+    # decode forward 成功后才发布。
+    seq.advance_computed_tokens(1)
+    manager.publish_computed_blocks(seq)
+
+    assert (
+        manager.blocks[block_id].hash
+        != -1
+    )

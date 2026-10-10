@@ -257,7 +257,10 @@ class Scheduler:
 
                 self.preempt(victim)
             else:
-                self.block_manager.may_append(seq)
+                self.block_manager.may_append(
+                    seq,
+                    publish_completed_block=False,
+                )
                 scheduled.append(seq)
                 self._update_peaks()
 
@@ -306,7 +309,10 @@ class Scheduler:
 
         # Correctness MVP: reserve the complete prompt KV
         # capacity even though only one chunk is computed.
-        self.block_manager.allocate(seq)
+        self.block_manager.allocate(
+            seq,
+            publish_new_blocks=False,
+        )
 
         # Prefix cache hits already have valid KV entries.
         if seq.num_cached_tokens > 0:
