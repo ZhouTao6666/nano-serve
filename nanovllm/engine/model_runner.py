@@ -6,6 +6,7 @@ from multiprocessing.shared_memory import SharedMemory
 
 from nanovllm.config import Config
 from nanovllm.engine.sequence import Sequence
+from nanovllm.engine.scheduler import PrefillWork
 from nanovllm.models.qwen3 import Qwen3ForCausalLM
 from nanovllm.layers.sampler import Sampler
 from nanovllm.utils.context import set_context, get_context, reset_context
@@ -123,42 +124,146 @@ class ModelRunner:
         block_tables = torch.tensor(block_tables, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         return block_tables
 
-    def prepare_prefill(self, seqs: list[Sequence]):
+    def prepare_prefill(
+        self,
+        prefill_work: list[PrefillWork],
+    ):
         input_ids = []
         positions = []
+
         cu_seqlens_q = [0]
         cu_seqlens_k = [0]
+
         max_seqlen_q = 0
         max_seqlen_k = 0
+
         slot_mapping = []
         block_tables = None
-        for seq in seqs:
-            seqlen = len(seq)
-            input_ids.extend(seq[seq.num_cached_tokens:])
-            positions.extend(list(range(seq.num_cached_tokens, seqlen)))
-            seqlen_q = seqlen - seq.num_cached_tokens
-            seqlen_k = seqlen
-            cu_seqlens_q.append(cu_seqlens_q[-1] + seqlen_q)
-            cu_seqlens_k.append(cu_seqlens_k[-1] + seqlen_k)
-            max_seqlen_q = max(seqlen_q, max_seqlen_q)
-            max_seqlen_k = max(seqlen_k, max_seqlen_k)
-            if not seq.block_table:    # warmup
+
+        seqs = [
+            work.seq
+            for work in prefill_work
+        ]
+
+        for work in prefill_work:
+            seq = work.seq
+            token_start = work.token_start
+            token_end = work.token_end
+
+            assert (
+                0
+                <= token_start
+                < token_end
+                <= seq.num_prompt_tokens
+            )
+
+            input_ids.extend(
+                seq[token_start:token_end]
+            )
+
+            positions.extend(
+                range(token_start, token_end)
+            )
+
+            query_length = (
+                token_end - token_start
+            )
+            context_length = token_end
+
+            cu_seqlens_q.append(
+                cu_seqlens_q[-1]
+                + query_length
+            )
+            cu_seqlens_k.append(
+                cu_seqlens_k[-1]
+                + context_length
+            )
+
+            max_seqlen_q = max(
+                max_seqlen_q,
+                query_length,
+            )
+            max_seqlen_k = max(
+                max_seqlen_k,
+                context_length,
+            )
+
+            # warmup 时还没有分配 KV cache block。
+            if not seq.block_table:
                 continue
-            for i in range(seq.num_cached_blocks, seq.num_blocks):
-                start = seq.block_table[i] * self.block_size
-                if i != seq.num_blocks - 1:
-                    end = start + self.block_size
-                else:
-                    end = start + seq.last_block_num_tokens 
-                slot_mapping.extend(list(range(start, end)))
-        if cu_seqlens_k[-1] > cu_seqlens_q[-1]:    # prefix cache
-            block_tables = self.prepare_block_tables(seqs)
-        input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
-        positions = torch.tensor(positions, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
-        cu_seqlens_q = torch.tensor(cu_seqlens_q, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
-        cu_seqlens_k = torch.tensor(cu_seqlens_k, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
-        slot_mapping = torch.tensor(slot_mapping, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
-        set_context(True, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, slot_mapping, None, block_tables)
+
+            # 只写当前 chunk 对应的 KV slot。
+            for token_index in range(
+                token_start,
+                token_end,
+            ):
+                block_index = (
+                    token_index // self.block_size
+                )
+                block_offset = (
+                    token_index % self.block_size
+                )
+
+                block_id = seq.block_table[
+                    block_index
+                ]
+
+                slot_mapping.append(
+                    block_id * self.block_size
+                    + block_offset
+                )
+
+        # token_start > 0 表示当前 query 前面已经存在
+        # Prefix Cache 或之前完成的 prefill chunk。
+        if any(
+            work.token_start > 0
+            for work in prefill_work
+        ):
+            block_tables = (
+                self.prepare_block_tables(seqs)
+            )
+
+        input_ids = torch.tensor(
+            input_ids,
+            dtype=torch.int64,
+            pin_memory=True,
+        ).cuda(non_blocking=True)
+
+        positions = torch.tensor(
+            positions,
+            dtype=torch.int64,
+            pin_memory=True,
+        ).cuda(non_blocking=True)
+
+        cu_seqlens_q = torch.tensor(
+            cu_seqlens_q,
+            dtype=torch.int32,
+            pin_memory=True,
+        ).cuda(non_blocking=True)
+
+        cu_seqlens_k = torch.tensor(
+            cu_seqlens_k,
+            dtype=torch.int32,
+            pin_memory=True,
+        ).cuda(non_blocking=True)
+
+        slot_mapping = torch.tensor(
+            slot_mapping,
+            dtype=torch.int32,
+            pin_memory=True,
+        ).cuda(non_blocking=True)
+
+        set_context(
+            True,
+            cu_seqlens_q,
+            cu_seqlens_k,
+            max_seqlen_q,
+            max_seqlen_k,
+            slot_mapping,
+            None,
+            block_tables,
+        )
+
         return input_ids, positions
 
     def prepare_decode(self, seqs: list[Sequence]):
@@ -219,8 +324,88 @@ class ModelRunner:
             graph.replay()
             return self.model.compute_logits(graph_vars["outputs"][:bs])
 
-    def run(self, seqs: list[Sequence], is_prefill: bool) -> list[int]:
-        input_ids, positions = self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)
+    def run_prefill(
+        self,
+        prefill_work: list[PrefillWork],
+    ) -> list[int | None] | None:
+        input_ids, positions = (
+            self.prepare_prefill(
+                prefill_work
+            )
+        )
+
+        logits = self.run_model(
+            input_ids,
+            positions,
+            True,
+        )
+
+        if self.rank != 0:
+            reset_context()
+            return None
+
+        # 与 PrefillWork 一一对应。
+        # None 表示这个 chunk 只是写入 KV，
+        # 不生成 completion token。
+        results: list[int | None] = [
+            None
+            for _ in prefill_work
+        ]
+
+        final_indices = [
+            index
+            for index, work
+            in enumerate(prefill_work)
+            if (
+                work.token_end
+                == work.seq.num_prompt_tokens
+            )
+        ]
+
+        if final_indices:
+            final_seqs = [
+                prefill_work[index].seq
+                for index in final_indices
+            ]
+
+            temperatures, sampling_mode = (
+                self.prepare_sample(final_seqs)
+            )
+
+            index_tensor = torch.tensor(
+                final_indices,
+                dtype=torch.int64,
+                device=logits.device,
+            )
+
+            final_logits = logits.index_select(
+                0,
+                index_tensor,
+            )
+
+            sampled_token_ids = self.sampler(
+                final_logits,
+                temperatures,
+                sampling_mode,
+            ).tolist()
+
+            for index, token_id in zip(
+                final_indices,
+                sampled_token_ids,
+            ):
+                results[index] = token_id
+
+        reset_context()
+        return results
+
+    def run_decode(
+        self,
+        seqs: list[Sequence],
+    ) -> list[int] | None:
+        input_ids, positions = (
+            self.prepare_decode(seqs)
+        )
+
         if self.rank == 0:
             temperatures, sampling_mode = (
                 self.prepare_sample(seqs)
@@ -232,7 +417,7 @@ class ModelRunner:
         logits = self.run_model(
             input_ids,
             positions,
-            is_prefill,
+            False,
         )
 
         if self.rank == 0:
@@ -243,8 +428,47 @@ class ModelRunner:
             ).tolist()
         else:
             token_ids = None
+
         reset_context()
         return token_ids
+
+    def run(
+        self,
+        seqs: list[Sequence],
+        is_prefill: bool,
+    ) -> list[int] | None:
+        if not is_prefill:
+            return self.run_decode(seqs)
+
+        # 兼容当前 LLMEngine 的 Legacy 调用方式。
+        prefill_work = [
+            PrefillWork(
+                seq=seq,
+                token_start=seq.num_cached_tokens,
+                token_end=seq.num_prompt_tokens,
+            )
+            for seq in seqs
+        ]
+
+        results = self.run_prefill(
+            prefill_work
+        )
+
+        if results is None:
+            return None
+
+        # Legacy prefill 每个请求都是最终 chunk，
+        # 因而每个位置都必须采样出 token。
+        assert all(
+            token_id is not None
+            for token_id in results
+        )
+
+        return [
+            token_id
+            for token_id in results
+            if token_id is not None
+        ]
 
     @torch.inference_mode()
     def capture_cudagraph(self):
