@@ -96,6 +96,10 @@ class Scheduler:
             if seq.seq_id == seq_id:
                 self.running.remove(seq)
                 self.block_manager.deallocate(seq)
+
+                # The request no longer owns valid KV entries after
+                # deallocation.
+                seq.num_computed_tokens = 0
                 seq.status = SequenceStatus.ABORTED
 
                 self.total_aborts += 1
