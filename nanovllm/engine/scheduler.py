@@ -106,6 +106,12 @@ class Scheduler:
         return False
 
     def schedule(self) -> SchedulerOutput:
+        if self.enable_chunked_prefill:
+            return self._schedule_chunked()
+
+        return self._schedule_legacy()
+
+    def _schedule_legacy(self) -> SchedulerOutput:
         # Preserve the legacy prefill-first policy for now.
         scheduled_seqs: list[Sequence] = []
         num_seqs = 0
@@ -207,9 +213,216 @@ class Scheduler:
             num_prefill_tokens=0,
         )
 
+    def _schedule_chunked_decode(
+        self,
+    ) -> list[Sequence]:
+        scheduled: list[Sequence] = []
+
+        # Iterate over a snapshot because preemption may modify
+        # the running deque.
+        for seq in list(self.running):
+            if len(scheduled) >= self.max_num_seqs:
+                break
+
+            if seq not in self.running:
+                continue
+
+            if not seq.is_decoding:
+                continue
+
+            # A sampled token must exist before a decode forward.
+            if seq.num_computed_tokens >= len(seq):
+                continue
+
+            while not self.block_manager.can_append(seq):
+                victim = next(
+                    (
+                        candidate
+                        for candidate in reversed(
+                            self.running
+                        )
+                        if candidate is not seq
+                        and candidate not in scheduled
+                    ),
+                    None,
+                )
+
+                if victim is None:
+                    self.preempt(seq)
+                    break
+
+                self.preempt(victim)
+            else:
+                self.block_manager.may_append(seq)
+                scheduled.append(seq)
+                self._update_peaks()
+
+        return scheduled
+
+    def _make_prefill_work(
+        self,
+        seq: Sequence,
+        token_budget: int,
+    ) -> PrefillWork | None:
+        if token_budget <= 0:
+            return None
+
+        if not seq.is_prefilling:
+            return None
+
+        num_tokens = min(
+            seq.remaining_prefill_tokens,
+            self.prefill_chunk_size,
+            token_budget,
+        )
+
+        if num_tokens <= 0:
+            return None
+
+        return PrefillWork(
+            seq=seq,
+            token_start=seq.num_computed_tokens,
+            token_end=(
+                seq.num_computed_tokens
+                + num_tokens
+            ),
+        )
+
+    def _admit_waiting_for_chunked_prefill(
+        self,
+        seq: Sequence,
+    ) -> None:
+        assert self.waiting
+        assert self.waiting[0] is seq
+        assert seq.num_computed_tokens == 0
+        assert not seq.block_table
+
+        if seq.first_scheduled_time is None:
+            seq.first_scheduled_time = perf_counter()
+
+        # Correctness MVP: reserve the complete prompt KV
+        # capacity even though only one chunk is computed.
+        self.block_manager.allocate(seq)
+
+        # Prefix cache hits already have valid KV entries.
+        if seq.num_cached_tokens > 0:
+            seq.advance_computed_tokens(
+                seq.num_cached_tokens
+            )
+
+        if not seq.prefix_cache_accounted:
+            self.prefix_cache_hit_tokens += (
+                seq.num_cached_tokens
+            )
+            self.prefix_cache_prompt_tokens += (
+                seq.num_prompt_tokens
+            )
+            seq.prefix_cache_accounted = True
+
+        # BlockManager must preserve at least one uncached prompt
+        # token so the final prompt logits can be produced.
+        assert seq.num_computed_tokens < (
+            seq.num_prompt_tokens
+        )
+
+        seq.status = SequenceStatus.RUNNING
+        self.waiting.popleft()
+        self.running.append(seq)
+        self._update_peaks()
+
+    def _schedule_chunked(self) -> SchedulerOutput:
+        token_budget = self.max_num_batched_tokens
+
+        # Decode receives budget first. Each regular decode
+        # request computes one token.
+        decode_seqs = self._schedule_chunked_decode()
+        num_decode_tokens = len(decode_seqs)
+        token_budget -= num_decode_tokens
+
+        assert token_budget >= 0
+
+        prefill_work: list[PrefillWork] = []
+
+        # Continue already-admitted partial prefills before
+        # admitting new requests.
+        for seq in list(self.running):
+            if token_budget <= 0:
+                break
+
+            if (
+                len(prefill_work)
+                >= self.max_num_seqs
+            ):
+                break
+
+            work = self._make_prefill_work(
+                seq,
+                token_budget,
+            )
+
+            if work is None:
+                continue
+
+            prefill_work.append(work)
+            token_budget -= work.num_tokens
+
+        # Admit new requests in FCFS order. Because decode and
+        # prefill are separate micro-batches, max_num_seqs is
+        # applied independently to each list.
+        while (
+            self.waiting
+            and token_budget > 0
+            and len(prefill_work) < self.max_num_seqs
+        ):
+            seq = self.waiting[0]
+
+            if not self.block_manager.can_allocate(seq):
+                break
+
+            self._admit_waiting_for_chunked_prefill(
+                seq
+            )
+
+            work = self._make_prefill_work(
+                seq,
+                token_budget,
+            )
+
+            assert work is not None
+
+            prefill_work.append(work)
+            token_budget -= work.num_tokens
+
+        assert decode_seqs or prefill_work
+
+        num_prefill_tokens = sum(
+            work.num_tokens
+            for work in prefill_work
+        )
+
+        output = SchedulerOutput(
+            decode_seqs=decode_seqs,
+            prefill_work=prefill_work,
+            num_decode_tokens=num_decode_tokens,
+            num_prefill_tokens=num_prefill_tokens,
+        )
+
+        assert (
+            output.num_scheduled_tokens
+            <= self.max_num_batched_tokens
+        )
+
+        return output
+
     def preempt(self, seq: Sequence):
         seq.status = SequenceStatus.WAITING
         self.block_manager.deallocate(seq)
+
+        # All request-owned KV entries are invalid after
+        # deallocation. Prefix hits will be discovered again
+        # when the request is admitted later.
+        seq.num_computed_tokens = 0
+
         self.waiting.appendleft(seq)
 
         self.total_preemptions += 1
