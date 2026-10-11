@@ -99,3 +99,34 @@ def test_scheduler_counts_multiple_prefill_queries():
     assert output.num_decode_tokens == 0
     assert output.num_prefill_tokens == 8
     assert output.num_scheduled_tokens == 8
+
+def test_legacy_prefix_hit_updates_computed_progress():
+    scheduler = make_scheduler()
+
+    cached = Sequence(
+        [1, 2, 3, 4, 5, 6],
+        block_size=4,
+    )
+
+    scheduler.block_manager.allocate(cached)
+    scheduler.block_manager.deallocate(cached)
+
+    seq = Sequence(
+        [1, 2, 3, 4, 9, 10],
+        block_size=4,
+    )
+
+    scheduler.add(seq)
+    output = scheduler.schedule()
+
+    assert seq.num_cached_tokens == 4
+    assert seq.num_computed_tokens == 4
+
+    assert len(output.prefill_work) == 1
+
+    work = output.prefill_work[0]
+
+    assert work.seq is seq
+    assert work.token_start == 4
+    assert work.token_end == 6
+    assert work.num_tokens == 2

@@ -11,7 +11,10 @@ from transformers import AutoTokenizer
 from nanovllm.config import Config
 from nanovllm.sampling_params import SamplingParams
 from nanovllm.engine.sequence import Sequence
-from nanovllm.engine.scheduler import Scheduler
+from nanovllm.engine.scheduler import (
+    Scheduler,
+    PrefillWork,
+)
 from nanovllm.engine.model_runner import ModelRunner
 
 @dataclass(frozen=True)
@@ -92,73 +95,69 @@ class LLMEngine:
     def abort_request(self, seq_id: int) -> bool:
         return self.scheduler.abort(seq_id)
 
-    def step_with_events(self):
-        # Mark scheduler execution for Nsight Systems.
+    def _run_model_micro_batch(
+        self,
+        method_name: str,
+        payload,
+        model_label: str,
+    ):
         if self.enable_nvtx:
-            torch.cuda.nvtx.range_push("scheduler.schedule")
+            torch.cuda.nvtx.range_push(
+                model_label
+            )
 
         try:
-            scheduler_output = self.scheduler.schedule()
-        finally:
-            if self.enable_nvtx:
-                torch.cuda.nvtx.range_pop()
-
-        if scheduler_output.prefill_work:
-            # The legacy scheduler still returns either prefill
-            # work or decode work, never both in the same step.
-            assert not scheduler_output.decode_seqs
-
-            seqs = [
-                work.seq
-                for work in scheduler_output.prefill_work
-            ]
-            is_prefill = True
-        else:
-            assert scheduler_output.decode_seqs
-
-            seqs = scheduler_output.decode_seqs
-            is_prefill = False
-
-        # Distinguish prefill and decode model execution.
-        model_label = (
-            f"model.prefill:batch={len(seqs)}"
-            if is_prefill
-            else f"model.decode:batch={len(seqs)}"
-        )
-
-        if self.enable_nvtx:
-            torch.cuda.nvtx.range_push(model_label)
-
-        try:
-            token_ids = self.model_runner.call(
-                "run",
-                seqs,
-                is_prefill,
+            return self.model_runner.call(
+                method_name,
+                payload,
             )
         finally:
             if self.enable_nvtx:
                 torch.cuda.nvtx.range_pop()
 
-        # Mark token postprocessing, completion checks, and KV release.
+    def _postprocess_batch(
+        self,
+        seqs: list[Sequence],
+        token_ids: list[int],
+    ):
+        if not seqs:
+            return [], []
+
+        assert len(seqs) == len(token_ids)
+
         if self.enable_nvtx:
-            torch.cuda.nvtx.range_push("scheduler.postprocess")
+            torch.cuda.nvtx.range_push(
+                "scheduler.postprocess"
+            )
 
         try:
-            self.scheduler.postprocess(seqs, token_ids)
+            self.scheduler.postprocess(
+                seqs,
+                token_ids,
+            )
         finally:
             if self.enable_nvtx:
                 torch.cuda.nvtx.range_pop()
 
-        # Build output events after postprocessing.
         events = []
-        for seq, token_id in zip(seqs, token_ids):
+
+        for seq, token_id in zip(
+            seqs,
+            token_ids,
+        ):
             finish_reason = None
+
             if seq.is_finished:
                 finish_reason = (
                     "stop"
-                    if not seq.ignore_eos and token_id == self.scheduler.eos
+                    if (
+                        not seq.ignore_eos
+                        and token_id
+                        == self.scheduler.eos
+                    )
                     else "length"
                 )
+
             events.append(
                 TokenEvent(
                     seq_id=seq.seq_id,
@@ -167,22 +166,217 @@ class LLMEngine:
                     finish_reason=finish_reason,
                     arrival_time=seq.arrival_time,
                     admitted_time=seq.admitted_time,
-                    first_scheduled_time=seq.first_scheduled_time,
-                    first_token_time=seq.first_token_time,
-                    token_time=seq.token_timestamps[-1],
-                    finished_time=seq.finished_time,
+                    first_scheduled_time=(
+                        seq.first_scheduled_time
+                    ),
+                    first_token_time=(
+                        seq.first_token_time
+                    ),
+                    token_time=(
+                        seq.token_timestamps[-1]
+                    ),
+                    finished_time=(
+                        seq.finished_time
+                    ),
                 )
             )
 
         outputs = [
-            (seq.seq_id, seq.completion_token_ids)
-            for seq in seqs if seq.is_finished
+            (
+                seq.seq_id,
+                seq.completion_token_ids,
+            )
+            for seq in seqs
+            if seq.is_finished
         ]
-        num_tokens = (
-            sum(len(seq) for seq in seqs)
-            if is_prefill else -len(seqs)
+
+        return events, outputs
+
+
+    def _execute_decode(
+        self,
+        seqs: list[Sequence],
+    ):
+        assert seqs
+
+        for seq in seqs:
+            # 已采样但尚未计算的 token 正好有一个。
+            assert (
+                seq.num_computed_tokens
+                == len(seq) - 1
+            )
+
+        token_ids = self._run_model_micro_batch(
+            "run_decode",
+            seqs,
+            f"model.decode:batch={len(seqs)}",
         )
-        return events, outputs, num_tokens
+
+        assert token_ids is not None
+        assert len(token_ids) == len(seqs)
+
+        # forward 成功后才能提交进度。
+        # 必须在 postprocess append 下一个 token 前完成。
+        for seq in seqs:
+            seq.advance_computed_tokens(1)
+
+            self.scheduler.block_manager \
+                .publish_computed_blocks(seq)
+
+        return self._postprocess_batch(
+            seqs,
+            token_ids,
+        )
+
+    def _execute_prefill(
+        self,
+        prefill_work: list[PrefillWork],
+    ):
+        assert prefill_work
+
+        for work in prefill_work:
+            assert (
+                work.seq.num_computed_tokens
+                == work.token_start
+            )
+
+        sampled_results = (
+            self._run_model_micro_batch(
+                "run_prefill",
+                prefill_work,
+                (
+                    "model.prefill:"
+                    f"batch={len(prefill_work)}:"
+                    f"tokens={sum(work.num_tokens for work in prefill_work)}"
+                ),
+            )
+        )
+
+        assert sampled_results is not None
+        assert (
+            len(sampled_results)
+            == len(prefill_work)
+        )
+
+        # 先为所有成功执行的 chunk 提交进度。
+        for work in prefill_work:
+            seq = work.seq
+
+            assert (
+                seq.num_computed_tokens
+                == work.token_start
+            )
+
+            seq.advance_computed_tokens(
+                work.num_tokens
+            )
+
+            assert (
+                seq.num_computed_tokens
+                == work.token_end
+            )
+
+            self.scheduler.block_manager \
+                .publish_computed_blocks(seq)
+
+        final_seqs = []
+        final_token_ids = []
+
+        for work, token_id in zip(
+            prefill_work,
+            sampled_results,
+        ):
+            if token_id is None:
+                # 中间 chunk 不应完成整个 prompt。
+                assert (
+                    work.token_end
+                    < work.seq.num_prompt_tokens
+                )
+                continue
+
+            # 只有最终 chunk 才能产生采样 token。
+            assert (
+                work.token_end
+                == work.seq.num_prompt_tokens
+            )
+            assert (
+                work.seq.num_computed_tokens
+                == work.seq.num_prompt_tokens
+            )
+
+            final_seqs.append(work.seq)
+            final_token_ids.append(token_id)
+
+        # 全部都是中间 chunk 时，不调用 postprocess。
+        if not final_seqs:
+            return [], []
+
+        return self._postprocess_batch(
+            final_seqs,
+            final_token_ids,
+        )
+
+    def step_with_events(self):
+        if self.enable_nvtx:
+            torch.cuda.nvtx.range_push(
+                "scheduler.schedule"
+            )
+
+        try:
+            scheduler_output = (
+                self.scheduler.schedule()
+            )
+        finally:
+            if self.enable_nvtx:
+                torch.cuda.nvtx.range_pop()
+
+        all_events = []
+        all_outputs = []
+
+        # Chunked 模式下允许 decode 和 prefill
+        # 同时出现在一个 SchedulerOutput 中。
+        # 必须先执行 decode。
+        if scheduler_output.decode_seqs:
+            events, outputs = (
+                self._execute_decode(
+                    scheduler_output.decode_seqs
+                )
+            )
+
+            all_events.extend(events)
+            all_outputs.extend(outputs)
+
+        if scheduler_output.prefill_work:
+            events, outputs = (
+                self._execute_prefill(
+                    scheduler_output.prefill_work
+                )
+            )
+
+            all_events.extend(events)
+            all_outputs.extend(outputs)
+
+        assert (
+            scheduler_output.decode_seqs
+            or scheduler_output.prefill_work
+        )
+
+        # 该值只用于离线进度显示。mixed step 优先
+        # 报告本轮实际执行的 prefill token 数。
+        if scheduler_output.prefill_work:
+            num_tokens = (
+                scheduler_output.num_prefill_tokens
+            )
+        else:
+            num_tokens = (
+                -scheduler_output.num_decode_tokens
+            )
+
+        return (
+            all_events,
+            all_outputs,
+            num_tokens,
+        )
 
     def step(self):
         _, outputs, num_tokens = self.step_with_events()

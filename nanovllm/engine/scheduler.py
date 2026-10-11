@@ -140,6 +140,11 @@ class Scheduler:
             num_seqs += 1
             self.block_manager.allocate(seq)
 
+            if seq.num_cached_tokens > 0:
+                seq.advance_computed_tokens(
+                    seq.num_cached_tokens
+                )
+
             # num_cached_tokens is valid only after allocate().
             # Account for each request once to avoid double
             # counting after preemption.
@@ -166,7 +171,7 @@ class Scheduler:
             prefill_work = [
                 PrefillWork(
                     seq=seq,
-                    token_start=seq.num_cached_tokens,
+                    token_start=seq.num_computed_tokens,
                     token_end=seq.num_prompt_tokens,
                 )
                 for seq in scheduled_seqs
