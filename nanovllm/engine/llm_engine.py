@@ -316,7 +316,7 @@ class LLMEngine:
             final_token_ids,
         )
 
-    def step_with_events(self):
+    def step_with_event_batches(self):
         if self.enable_nvtx:
             torch.cuda.nvtx.range_push(
                 "scheduler.schedule"
@@ -330,12 +330,14 @@ class LLMEngine:
             if self.enable_nvtx:
                 torch.cuda.nvtx.range_pop()
 
-        all_events = []
-        all_outputs = []
+        assert (
+            scheduler_output.decode_seqs
+            or scheduler_output.prefill_work
+        )
 
-        # Chunked 模式下允许 decode 和 prefill
-        # 同时出现在一个 SchedulerOutput 中。
-        # 必须先执行 decode。
+        # 生成器在这里执行 decode，然后暂停。
+        # 调用方处理完 decode events 后，才会继续
+        # 执行后面的 prefill micro-batch。
         if scheduler_output.decode_seqs:
             events, outputs = (
                 self._execute_decode(
@@ -343,8 +345,11 @@ class LLMEngine:
                 )
             )
 
-            all_events.extend(events)
-            all_outputs.extend(outputs)
+            yield (
+                events,
+                outputs,
+                -scheduler_output.num_decode_tokens,
+            )
 
         if scheduler_output.prefill_work:
             events, outputs = (
@@ -353,29 +358,46 @@ class LLMEngine:
                 )
             )
 
+            yield (
+                events,
+                outputs,
+                scheduler_output.num_prefill_tokens,
+            )
+
+    def step_with_events(self):
+        all_events = []
+        all_outputs = []
+
+        num_prefill_tokens = 0
+        num_decode_tokens = 0
+
+        for events, outputs, num_tokens in (
+            self.step_with_event_batches()
+        ):
             all_events.extend(events)
             all_outputs.extend(outputs)
 
-        assert (
-            scheduler_output.decode_seqs
-            or scheduler_output.prefill_work
-        )
+            if num_tokens > 0:
+                num_prefill_tokens += num_tokens
+            else:
+                num_decode_tokens += -num_tokens
 
-        # 该值只用于离线进度显示。mixed step 优先
-        # 报告本轮实际执行的 prefill token 数。
-        if scheduler_output.prefill_work:
-            num_tokens = (
-                scheduler_output.num_prefill_tokens
+        # mixed step 仍沿用原来的显示语义：
+        # 只要执行了 prefill，就返回 prefill token 数；
+        # 否则返回负的 decode token 数。
+        if num_prefill_tokens > 0:
+            reported_num_tokens = (
+                num_prefill_tokens
             )
         else:
-            num_tokens = (
-                -scheduler_output.num_decode_tokens
+            reported_num_tokens = (
+                -num_decode_tokens
             )
 
         return (
             all_events,
             all_outputs,
-            num_tokens,
+            reported_num_tokens,
         )
 
     def step(self):

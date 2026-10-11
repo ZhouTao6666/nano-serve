@@ -4,7 +4,7 @@ from nanovllm.engine.llm_engine import LLMEngine
 from nanovllm.engine.scheduler import Scheduler
 from nanovllm.engine.sequence import Sequence
 from nanovllm.sampling_params import SamplingParams
-
+import pytest
 
 class FakeModelRunner:
 
@@ -129,3 +129,88 @@ def test_engine_commits_prefill_and_decode_progress():
         100,
         101,
     ]
+
+def test_decode_events_yield_before_prefill_executes():
+    engine = make_engine()
+
+    decoding = Sequence(
+        [1, 2],
+        sampling_params=SamplingParams(
+            temperature=0,
+            max_tokens=4,
+            ignore_eos=True,
+        ),
+        block_size=4,
+    )
+
+    engine.scheduler.add(decoding)
+
+    # 先让该请求完成 prefill，并产生首 token。
+    initial_plan = (
+        engine.scheduler.schedule()
+    )
+
+    initial_events, _ = (
+        engine._execute_prefill(
+            initial_plan.prefill_work
+        )
+    )
+
+    assert len(initial_events) == 1
+    assert decoding.num_computed_tokens == 2
+    assert len(decoding) == 3
+
+    prefilling = Sequence(
+        [10, 11, 12, 13, 14, 15],
+        sampling_params=SamplingParams(
+            temperature=0,
+            max_tokens=2,
+            ignore_eos=True,
+        ),
+        block_size=4,
+    )
+
+    engine.scheduler.add(prefilling)
+
+    event_batches = (
+        engine.step_with_event_batches()
+    )
+
+    # 第一批只执行 decode。
+    decode_events, decode_outputs, decode_count = (
+        next(event_batches)
+    )
+
+    assert len(decode_events) == 1
+    assert decode_events[0].seq_id == (
+        decoding.seq_id
+    )
+    assert decode_events[0].token_id == 101
+    assert decode_outputs == []
+    assert decode_count == -1
+
+    # 生成器此时暂停在 yield，prefill forward
+    # 尚未执行。
+    assert (
+        prefilling.num_computed_tokens
+        == 0
+    )
+
+    # 恢复生成器后才执行 prefill chunk。
+    prefill_events, prefill_outputs, prefill_count = (
+        next(event_batches)
+    )
+
+    assert prefill_events == []
+    assert prefill_outputs == []
+
+    # 总预算为 4，decode 使用 1，
+    # 当前 prefill chunk 使用剩余 3。
+    assert prefill_count == 3
+    assert (
+        prefilling.num_computed_tokens
+        == 3
+    )
+
+    with pytest.raises(StopIteration):
+        next(event_batches)

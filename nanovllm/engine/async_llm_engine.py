@@ -345,53 +345,14 @@ class AsyncLLMEngine:
                 if engine.is_finished():
                     continue
 
-                events, _, _ = engine.step_with_events()
-
-                for event in events:
-                    stream_state = streams.get(event.seq_id)
-
-                    if stream_state is None:
-                        continue
-
-                    stream_state.token_ids.append(event.token_id)
-
-                    full_text = engine.tokenizer.decode(
-                        stream_state.token_ids,
-                        skip_special_tokens=True,
-                        clean_up_tokenization_spaces=False,
+                for events, _, _ in (
+                    engine.step_with_event_batches()
+                ):
+                    self._dispatch_events(
+                        engine,
+                        streams,
+                        events,
                     )
-
-                    if full_text.startswith(stream_state.text):
-                        text_delta = full_text[len(stream_state.text):]
-                    else:
-                        text_delta = full_text
-
-                    stream_state.text = full_text
-
-                    output = RequestOutput(
-                        request_id=event.seq_id,
-                        token_id=event.token_id,
-                        text=text_delta,
-                        full_text=full_text,
-                        finished=event.finished,
-                        finish_reason=event.finish_reason,
-                        arrival_time=event.arrival_time,
-                        admitted_time=event.admitted_time,
-                        first_scheduled_time=(
-                            event.first_scheduled_time
-                        ),
-                        first_token_time=event.first_token_time,
-                        token_time=event.token_time,
-                        finished_time=event.finished_time,
-                    )
-
-                    stream_state.loop.call_soon_threadsafe(
-                        stream_state.output_queue.put_nowait,
-                        output,
-                    )
-
-                    if event.finished:
-                        streams.pop(event.seq_id, None)
 
         except Exception as exc:
             self._failure = exc
@@ -431,6 +392,80 @@ class AsyncLLMEngine:
                 shutdown_command.loop.call_soon_threadsafe(
                     self._set_future_result,
                     shutdown_command.result_future,
+                    None,
+                )
+
+    def _dispatch_events(
+        self,
+        engine: LLMEngine,
+        streams: dict[int, _StreamState],
+        events,
+    ):
+        for event in events:
+            stream_state = streams.get(
+                event.seq_id
+            )
+
+            # 请求可能已经被取消。
+            if stream_state is None:
+                continue
+
+            stream_state.token_ids.append(
+                event.token_id
+            )
+
+            full_text = engine.tokenizer.decode(
+                stream_state.token_ids,
+                skip_special_tokens=True,
+                clean_up_tokenization_spaces=False,
+            )
+
+            if full_text.startswith(
+                stream_state.text
+            ):
+                text_delta = full_text[
+                    len(stream_state.text):
+                ]
+            else:
+                text_delta = full_text
+
+            stream_state.text = full_text
+
+            output = RequestOutput(
+                request_id=event.seq_id,
+                token_id=event.token_id,
+                text=text_delta,
+                full_text=full_text,
+                finished=event.finished,
+                finish_reason=(
+                    event.finish_reason
+                ),
+                arrival_time=(
+                    event.arrival_time
+                ),
+                admitted_time=(
+                    event.admitted_time
+                ),
+                first_scheduled_time=(
+                    event.first_scheduled_time
+                ),
+                first_token_time=(
+                    event.first_token_time
+                ),
+                token_time=event.token_time,
+                finished_time=(
+                    event.finished_time
+                ),
+            )
+
+            stream_state.loop.call_soon_threadsafe(
+                stream_state.output_queue.put_nowait,
+                output,
+            )
+
+            if event.finished:
+                streams.pop(
+                    event.seq_id,
                     None,
                 )
 
