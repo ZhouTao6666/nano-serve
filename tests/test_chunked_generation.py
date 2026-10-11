@@ -26,10 +26,11 @@ def require_gpu_and_model():
 
 def make_llm(
     enable_chunked_prefill: bool,
+    enforce_eager: bool = True,
 ) -> LLM:
     return LLM(
         MODEL_PATH,
-        enforce_eager=True,
+        enforce_eager=enforce_eager,
         tensor_parallel_size=1,
         max_model_len=512,
         max_num_batched_tokens=512,
@@ -143,6 +144,35 @@ def generation_results():
     finally:
         chunked.exit()
 
+    chunked_graph = make_llm(
+        enable_chunked_prefill=True,
+        enforce_eager=False,
+    )
+
+    try:
+        graph_comparison = (
+            chunked_graph.generate(
+                [comparison_prompt],
+                params,
+                use_tqdm=False,
+            )[0]["token_ids"]
+        )
+
+        graph_batched_outputs = [
+            output["token_ids"]
+            for output in chunked_graph.generate(
+                [
+                    short_prompt,
+                    medium_prompt,
+                    long_prompt,
+                ],
+                params,
+                use_tqdm=False,
+            )
+        ]
+    finally:
+        chunked_graph.exit()
+
     return {
         "legacy_comparison": (
             legacy_comparison
@@ -156,6 +186,12 @@ def generation_results():
         ),
         "prefix_hit_delta": (
             prefix_hit_delta
+        ),
+        "graph_comparison": (
+            graph_comparison
+        ),
+        "graph_batched_outputs": (
+            graph_batched_outputs
         ),
     }
 
@@ -223,4 +259,33 @@ def test_chunked_prefix_cache_reuse_is_stable(
         == generation_results[
             "replayed_outputs"
         ][2]
+    )
+
+@pytest.mark.integration
+def test_chunked_cuda_graph_matches_eager(
+    generation_results,
+):
+    assert (
+        generation_results[
+            "graph_comparison"
+        ]
+        == generation_results[
+            "chunked_comparison"
+        ]
+    )
+
+    assert (
+        generation_results[
+            "graph_batched_outputs"
+        ]
+        == generation_results[
+            "batched_outputs"
+        ]
+    )
+
+    assert all(
+        len(token_ids) == 6
+        for token_ids in generation_results[
+            "graph_batched_outputs"
+        ]
     )
