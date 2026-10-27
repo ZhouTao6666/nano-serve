@@ -32,6 +32,7 @@ def create_app(
         model_path,
         use_fast=True,
     )
+    tokenizer_length = len(tokenizer)
 
     engine = AsyncLLMEngine(
         model_path,
@@ -174,7 +175,7 @@ def create_app(
             invalid_token_ids = [
                 token_id
                 for token_id in prompt_token_ids
-                if token_id < 0 or token_id >= len(tokenizer)
+                if token_id < 0 or token_id >= tokenizer_length
             ]
 
             if invalid_token_ids:

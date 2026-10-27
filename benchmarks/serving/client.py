@@ -1,4 +1,5 @@
 import json
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from time import perf_counter
 from typing import Any
@@ -108,6 +109,7 @@ async def send_request(
     input_tokens: int,
     output_tokens: int,
     ignore_eos: bool = False,
+    on_first_token: Callable[[], None] | None = None,
 ) -> RequestResult:
     """Send one streaming completion request and record its timeline."""
 
@@ -178,6 +180,9 @@ async def send_request(
 
                 result.token_timestamps.append(token_time)
                 result.output_tokens += 1
+
+                if result.output_tokens == 1 and on_first_token is not None:
+                    on_first_token()
 
                 result.request_id = chunk.get("id")
 
