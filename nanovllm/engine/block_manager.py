@@ -81,14 +81,14 @@ class BlockManager:
                 != token_ids
             ):
                 cache_miss = True
-            # ¼´Ê¹ÃüÖÐÁËÕû¸ö prompt£¬Ò²±ØÐëÖØËã×îºóÒ»¸ö
-            # block£¬ÒÔ²úÉúÓÃÓÚ²ÉÑùµÄ logits¡£
-            is_last_prompt_block = (
-                i == seq.num_blocks - 1
+            # The last replay token needs a fresh KV entry even when
+            # its block is present in the prefix cache.
+            is_last_replay_block = (
+                i == (seq.replay_target - 1) // self.block_size
             )
             if (
                 not cache_miss
-                and is_last_prompt_block
+                and is_last_replay_block
             ):
                 cache_miss = True
             if cache_miss:
@@ -96,9 +96,9 @@ class BlockManager:
                 block = self._allocate_block(
                     block_id
                 )
-                # Legacy Ä£Ê½±£³ÖÔ­À´µÄÐÐÎª¡£
-                # Chunked Ä£Ê½´« False£¬µÈ´ý forward
-                # ÕæÕýÍê³ÉºóÔÙ·¢²¼¡£
+                # Legacy æ¨¡å¼ä¿æŒåŽŸæ¥çš„è¡Œä¸ºã€‚
+                # Chunked æ¨¡å¼ä¼  Falseï¼Œç­‰å¾… forward
+                # çœŸæ­£å®ŒæˆåŽå†å‘å¸ƒã€‚
                 if (
                     publish_new_blocks
                     and h != -1
@@ -118,8 +118,8 @@ class BlockManager:
                     block = self._allocate_block(
                         block_id
                     )
-                # _allocate_block() »á reset block£¬
-                # Òò´ËÖØÐÂ»Ö¸´ÒÑ¾­ÃüÖÐµÄ»º´æÐÅÏ¢¡£
+                # _allocate_block() ä¼š reset blockï¼Œ
+                # å› æ­¤é‡æ–°æ¢å¤å·²ç»å‘½ä¸­çš„ç¼“å­˜ä¿¡æ¯ã€‚
                 block.update(h, token_ids)
                 self.hash_to_block_id[h] = (
                     block_id
@@ -187,7 +187,11 @@ class BlockManager:
         seq.block_table.clear()
 
     def can_append(self, seq: Sequence) -> bool:
-        return len(self.free_block_ids) >= (len(seq) % self.block_size == 1)
+        needs_new_block = (
+            len(seq) % self.block_size == 1
+            and len(seq.block_table) < seq.num_blocks
+        )
+        return len(self.free_block_ids) >= needs_new_block
 
     def may_append(
         self,
@@ -197,10 +201,16 @@ class BlockManager:
         block_table = seq.block_table
         last_block = self.blocks[block_table[-1]]
         if len(seq) % self.block_size == 1:
-            assert last_block.hash != -1
-            block_id = self.free_block_ids[0]
-            self._allocate_block(block_id)
-            block_table.append(block_id)
+            if len(block_table) == seq.num_blocks:
+                # A preempted decode can reserve this still-empty block
+                # while replaying its earlier tokens.
+                assert last_block.hash == -1
+            else:
+                assert len(block_table) == seq.num_blocks - 1
+                assert last_block.hash != -1
+                block_id = self.free_block_ids[0]
+                self._allocate_block(block_id)
+                block_table.append(block_id)
         elif len(seq) % self.block_size == 0:
             assert last_block.hash == -1
             if publish_completed_block:

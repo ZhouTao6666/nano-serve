@@ -42,6 +42,9 @@ class RequestResult:
     # Number of output tokens actually received.
     output_tokens: int = 0
 
+    # Exact generated IDs, for cross-mode correctness checks under load.
+    token_ids: list[int] = field(default_factory=list)
+
     # Request ID returned by the server.
     request_id: str | None = None
 
@@ -196,6 +199,9 @@ async def send_request(
                 metadata = chunk.get("nanovllm")
 
                 if metadata is not None:
+                    token_id = metadata.get("token_id")
+                    if token_id is not None:
+                        result.token_ids.append(token_id)
                     server_timing = metadata.get("server_timing")
 
                     if server_timing is not None:

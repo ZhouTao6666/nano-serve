@@ -13,6 +13,16 @@ from nanovllm.utils.context import set_context, get_context, reset_context
 from nanovllm.utils.loader import load_model
 
 
+def graph_batch_sizes(max_bs: int) -> list[int]:
+    if max_bs < 1:
+        raise ValueError("max_bs must be positive")
+    return sorted({
+        max_bs,
+        *(bs for bs in (1, 2, 4, 8) if bs <= max_bs),
+        *range(16, max_bs + 1, 16),
+    })
+
+
 class ModelRunner:
 
     def __init__(self, config: Config, rank: int, event: Event | list[Event]):
@@ -108,7 +118,15 @@ class ModelRunner:
         num_kv_heads = hf_config.num_key_value_heads // self.world_size
         head_dim = getattr(hf_config, "head_dim", hf_config.hidden_size // hf_config.num_attention_heads)
         block_bytes = 2 * hf_config.num_hidden_layers * self.block_size * num_kv_heads * head_dim * hf_config.torch_dtype.itemsize
-        config.num_kvcache_blocks = int(total * config.gpu_memory_utilization - used - peak + current) // block_bytes
+        available_blocks = int(total * config.gpu_memory_utilization - used - peak + current) // block_bytes
+        if config.num_kvcache_blocks > 0:
+            if config.num_kvcache_blocks > available_blocks:
+                raise RuntimeError(
+                    "requested KV blocks exceed available capacity: "
+                    f"{config.num_kvcache_blocks} > {available_blocks}"
+                )
+        else:
+            config.num_kvcache_blocks = available_blocks
         assert config.num_kvcache_blocks > 0
         self.kv_cache = torch.empty(2, hf_config.num_hidden_layers, config.num_kvcache_blocks, self.block_size, num_kv_heads, head_dim)
         layer_id = 0
@@ -154,7 +172,7 @@ class ModelRunner:
                 0
                 <= token_start
                 < token_end
-                <= seq.num_prompt_tokens
+                <= seq.replay_target
             )
 
             input_ids.extend(
@@ -188,11 +206,11 @@ class ModelRunner:
                 context_length,
             )
 
-            # warmup Ê±»¹Ã»ÓĞ·ÖÅä KV cache block¡£
+            # warmup æ—¶è¿˜æ²¡æœ‰åˆ†é… KV cache blockã€‚
             if not seq.block_table:
                 continue
 
-            # Ö»Ğ´µ±Ç° chunk ¶ÔÓ¦µÄ KV slot¡£
+            # åªå†™å½“å‰ chunk å¯¹åº”çš„ KV slotã€‚
             for token_index in range(
                 token_start,
                 token_end,
@@ -213,8 +231,8 @@ class ModelRunner:
                     + block_offset
                 )
 
-        # token_start > 0 ±íÊ¾µ±Ç° query Ç°ÃæÒÑ¾­´æÔÚ
-        # Prefix Cache »òÖ®Ç°Íê³ÉµÄ prefill chunk¡£
+        # token_start > 0 è¡¨ç¤ºå½“å‰ query å‰é¢å·²ç»å­˜åœ¨
+        # Prefix Cache æˆ–ä¹‹å‰å®Œæˆçš„ prefill chunkã€‚
         if any(
             work.token_start > 0
             for work in prefill_work
@@ -344,9 +362,9 @@ class ModelRunner:
             reset_context()
             return None
 
-        # Óë PrefillWork Ò»Ò»¶ÔÓ¦¡£
-        # None ±íÊ¾Õâ¸ö chunk Ö»ÊÇĞ´Èë KV£¬
-        # ²»Éú³É completion token¡£
+        # ä¸ PrefillWork ä¸€ä¸€å¯¹åº”ã€‚
+        # None è¡¨ç¤ºè¿™ä¸ª chunk åªæ˜¯å†™å…¥ KVï¼Œ
+        # ä¸ç”Ÿæˆ completion tokenã€‚
         results: list[int | None] = [
             None
             for _ in prefill_work
@@ -357,8 +375,8 @@ class ModelRunner:
             for index, work
             in enumerate(prefill_work)
             if (
-                work.token_end
-                == work.seq.num_prompt_tokens
+                work.seq.num_completion_tokens == 0
+                and work.token_end == work.seq.num_prompt_tokens
             )
         ]
 
@@ -440,7 +458,7 @@ class ModelRunner:
         if not is_prefill:
             return self.run_decode(seqs)
 
-        # ¼æÈİµ±Ç° LLMEngine µÄ Legacy µ÷ÓÃ·½Ê½¡£
+        # å…¼å®¹å½“å‰ LLMEngine çš„ Legacy è°ƒç”¨æ–¹å¼ã€‚
         prefill_work = [
             PrefillWork(
                 seq=seq,
@@ -457,8 +475,8 @@ class ModelRunner:
         if results is None:
             return None
 
-        # Legacy prefill Ã¿¸öÇëÇó¶¼ÊÇ×îÖÕ chunk£¬
-        # Òò¶øÃ¿¸öÎ»ÖÃ¶¼±ØĞë²ÉÑù³ö token¡£
+        # Legacy prefill æ¯ä¸ªè¯·æ±‚éƒ½æ˜¯æœ€ç»ˆ chunkï¼Œ
+        # å› è€Œæ¯ä¸ªä½ç½®éƒ½å¿…é¡»é‡‡æ ·å‡º tokenã€‚
         assert all(
             token_id is not None
             for token_id in results
@@ -482,7 +500,7 @@ class ModelRunner:
         context_lens = torch.zeros(max_bs, dtype=torch.int32)
         block_tables = torch.zeros(max_bs, max_num_blocks, dtype=torch.int32)
         outputs = torch.zeros(max_bs, hf_config.hidden_size)
-        self.graph_bs = [1, 2, 4, 8] + list(range(16, max_bs + 1, 16))
+        self.graph_bs = graph_batch_sizes(max_bs)
         self.graphs = {}
         self.graph_pool = None
 

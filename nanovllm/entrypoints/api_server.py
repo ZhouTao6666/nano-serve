@@ -284,6 +284,17 @@ def main():
         default=2048,
     )
     parser.add_argument(
+        "--max-num-seqs",
+        type=int,
+        default=512,
+    )
+    parser.add_argument(
+        "--num-kv-cache-blocks",
+        type=int,
+        default=-1,
+        help="Fix KV capacity for reproducible comparisons (-1: auto).",
+    )
+    parser.add_argument(
         "--enforce-eager",
         action="store_true",
     )
@@ -297,9 +308,8 @@ def main():
         "--enable-chunked-prefill",
         action="store_true",
         help=(
-            "Enable chunked prefill scheduling. "
-            "The feature remains inactive until the chunked "
-            "scheduler path is implemented."
+            "Enable decode-first scheduling with token-budgeted "
+            "chunked prefill."
         ),
     )
     parser.add_argument(
@@ -318,12 +328,18 @@ def main():
         parser.error(
             "--prefill-chunk-size must be greater than 0"
         )
+    if args.max_num_seqs <= 0:
+        parser.error("--max-num-seqs must be greater than 0")
+    if args.num_kv_cache_blocks != -1 and args.num_kv_cache_blocks <= 0:
+        parser.error("--num-kv-cache-blocks must be positive or -1")
 
     app = create_app(
         model_path=args.model,
         gpu_memory_utilization=args.gpu_memory_utilization,
         max_model_len=args.max_model_len,
         max_num_batched_tokens=args.max_num_batched_tokens,
+        max_num_seqs=args.max_num_seqs,
+        num_kvcache_blocks=args.num_kv_cache_blocks,
         enforce_eager=args.enforce_eager,
         enable_nvtx=args.enable_nvtx,
         enable_chunked_prefill=(

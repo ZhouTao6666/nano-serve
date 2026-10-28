@@ -24,13 +24,17 @@ def llm():
             f"Model directory does not exist: {MODEL_PATH}"
         )
 
-    return LLM(
+    engine = LLM(
         MODEL_PATH,
         enforce_eager=True,
         tensor_parallel_size=1,
         max_model_len=512,
         gpu_memory_utilization=0.8,
     )
+    try:
+        yield engine
+    finally:
+        engine.exit()
 
 
 @pytest.mark.integration

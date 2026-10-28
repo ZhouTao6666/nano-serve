@@ -275,6 +275,7 @@ def _request_record(
             result.requested_output_tokens
         ),
         "output_tokens": result.output_tokens,
+        "token_ids": result.token_ids,
 
         "ttft_ms": result.ttft_ms,
         "tpot_ms": result.tpot_ms,

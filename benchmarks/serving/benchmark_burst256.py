@@ -60,8 +60,11 @@ async def run(args: argparse.Namespace) -> None:
 
         if server_before["enable_chunked_prefill"] != args.expect_chunked:
             raise RuntimeError("server chunked-prefill setting does not match")
-        if args.expect_chunked and server_before["prefill_chunk_size"] != 1024:
-            raise RuntimeError("server prefill chunk size is not 1024")
+        if (
+            args.expect_chunked
+            and server_before["prefill_chunk_size"] != args.prefill_chunk_size
+        ):
+            raise RuntimeError("server prefill chunk size does not match")
         if server_before["waiting_requests"] or server_before["running_requests"]:
             raise RuntimeError("server is not idle before the benchmark")
 
@@ -193,6 +196,7 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--label", required=True)
     parser.add_argument("--expect-chunked", action="store_true")
+    parser.add_argument("--prefill-chunk-size", type=int, default=1024)
     parser.add_argument("--output-dir", default="benchmarks/results/serving")
     asyncio.run(run(parser.parse_args()))
 

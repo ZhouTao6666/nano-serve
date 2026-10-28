@@ -138,7 +138,10 @@ class Scheduler:
                 seq.first_scheduled_time = perf_counter()
 
             num_seqs += 1
-            self.block_manager.allocate(seq)
+            self.block_manager.allocate(
+                seq,
+                publish_new_blocks=(seq.num_completion_tokens == 0),
+            )
 
             if seq.num_cached_tokens > 0:
                 seq.advance_computed_tokens(
@@ -172,7 +175,7 @@ class Scheduler:
                 PrefillWork(
                     seq=seq,
                     token_start=seq.num_computed_tokens,
-                    token_end=seq.num_prompt_tokens,
+                    token_end=seq.replay_target,
                 )
                 for seq in scheduled_seqs
             ]
@@ -336,9 +339,7 @@ class Scheduler:
 
         # BlockManager must preserve at least one uncached prompt
         # token so the final prompt logits can be produced.
-        assert seq.num_computed_tokens < (
-            seq.num_prompt_tokens
-        )
+        assert seq.num_computed_tokens < seq.replay_target
 
         seq.status = SequenceStatus.RUNNING
         self.waiting.popleft()
@@ -346,14 +347,46 @@ class Scheduler:
         self._update_peaks()
 
     def _schedule_chunked(self) -> SchedulerOutput:
-        token_budget = self.max_num_batched_tokens
+        # Retain the combined plan for direct Scheduler users. The online
+        # engine schedules prefill only after executing this decode plan,
+        # so blocks released by finished decodes can be reused immediately.
+        decode_seqs = self.schedule_chunked_decode()
+        prefill_work = self.schedule_chunked_prefill(
+            len(decode_seqs)
+        )
 
-        # Decode receives budget first. Each regular decode
-        # request computes one token.
-        decode_seqs = self._schedule_chunked_decode()
-        num_decode_tokens = len(decode_seqs)
-        token_budget -= num_decode_tokens
+        assert decode_seqs or prefill_work
 
+        output = SchedulerOutput(
+            decode_seqs=decode_seqs,
+            prefill_work=prefill_work,
+            num_decode_tokens=len(decode_seqs),
+            num_prefill_tokens=sum(
+                work.num_tokens
+                for work in prefill_work
+            ),
+        )
+
+        assert (
+            output.num_scheduled_tokens
+            <= self.max_num_batched_tokens
+        )
+
+        return output
+
+    def schedule_chunked_decode(self) -> list[Sequence]:
+        assert self.enable_chunked_prefill
+        return self._schedule_chunked_decode()
+
+    def schedule_chunked_prefill(
+        self,
+        num_decode_tokens: int,
+    ) -> list[PrefillWork]:
+        assert self.enable_chunked_prefill
+        token_budget = (
+            self.max_num_batched_tokens
+            - num_decode_tokens
+        )
         assert token_budget >= 0
 
         prefill_work: list[PrefillWork] = []
@@ -388,6 +421,7 @@ class Scheduler:
             self.waiting
             and token_budget > 0
             and len(prefill_work) < self.max_num_seqs
+            and len(self.running) < self.max_num_seqs
         ):
             seq = self.waiting[0]
 
@@ -408,28 +442,11 @@ class Scheduler:
             prefill_work.append(work)
             token_budget -= work.num_tokens
 
-        assert decode_seqs or prefill_work
-
-        num_prefill_tokens = sum(
-            work.num_tokens
-            for work in prefill_work
-        )
-
-        output = SchedulerOutput(
-            decode_seqs=decode_seqs,
-            prefill_work=prefill_work,
-            num_decode_tokens=num_decode_tokens,
-            num_prefill_tokens=num_prefill_tokens,
-        )
-
-        assert (
-            output.num_scheduled_tokens
-            <= self.max_num_batched_tokens
-        )
-
-        return output
+        return prefill_work
 
     def preempt(self, seq: Sequence):
+        if seq in self.running:
+            self.running.remove(seq)
         seq.status = SequenceStatus.WAITING
         self.block_manager.deallocate(seq)
 

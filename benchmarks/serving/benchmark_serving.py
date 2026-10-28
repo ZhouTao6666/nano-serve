@@ -24,6 +24,16 @@ from benchmarks.serving.metrics import make_run_directory
 from benchmarks.serving.metrics import poll_metrics
 from benchmarks.serving.metrics import save_benchmark_results
 
+
+def request_client_limits(concurrency: int) -> httpx.Limits:
+    """Keep HTTP connection pooling out of the server concurrency limit."""
+
+    return httpx.Limits(
+        max_connections=max(100, concurrency + 8),
+        max_keepalive_connections=max(20, concurrency),
+    )
+
+
 def format_metric(value: float | None) -> str:
     if value is None:
         return "N/A"
@@ -207,6 +217,7 @@ async def main_async(
     async with (
         httpx.AsyncClient(
             trust_env=False,
+            limits=request_client_limits(args.concurrency),
         ) as request_client,
         httpx.AsyncClient(
             trust_env=False,

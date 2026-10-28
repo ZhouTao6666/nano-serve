@@ -79,15 +79,23 @@ class Sequence:
     @property
     def remaining_prefill_tokens(self) -> int:
         return max(
-            self.num_prompt_tokens-self.num_computed_tokens,
+            self.replay_target-self.num_computed_tokens,
             0,
         )
+
+    @property
+    def replay_target(self) -> int:
+        # A preempted decode rebuilds the KV for emitted tokens except
+        # the final sampled token, which the next decode step computes.
+        if self.num_completion_tokens:
+            return len(self) - 1
+        return self.num_prompt_tokens
 
     @property
     def is_prefilling(self) -> bool:
         return(
             self.num_computed_tokens
-            < self.num_prompt_tokens
+            < self.replay_target
         )
 
     @property
@@ -144,7 +152,7 @@ class Sequence:
     def __getstate__(self):
         token_state = (
             self.token_ids
-            if self.num_completion_tokens == 0
+            if self.num_completion_tokens == 0 or self.is_prefilling
             else self.last_token
         )
 
@@ -169,7 +177,8 @@ class Sequence:
             token_state,
         ) = state
 
-        if self.num_completion_tokens == 0:
+        if isinstance(token_state, list):
             self.token_ids = token_state
+            self.last_token = token_state[-1]
         else:
             self.last_token = token_state

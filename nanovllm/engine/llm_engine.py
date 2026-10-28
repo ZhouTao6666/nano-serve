@@ -200,7 +200,7 @@ class LLMEngine:
         assert seqs
 
         for seq in seqs:
-            # ÒÑ²ÉÑùµ«ÉĞÎ´¼ÆËãµÄ token ÕıºÃÓĞÒ»¸ö¡£
+            # å·²é‡‡æ ·ä½†å°šæœªè®¡ç®—çš„ token æ­£å¥½æœ‰ä¸€ä¸ªã€‚
             assert (
                 seq.num_computed_tokens
                 == len(seq) - 1
@@ -215,8 +215,8 @@ class LLMEngine:
         assert token_ids is not None
         assert len(token_ids) == len(seqs)
 
-        # forward ³É¹¦ºó²ÅÄÜÌá½»½ø¶È¡£
-        # ±ØĞëÔÚ postprocess append ÏÂÒ»¸ö token Ç°Íê³É¡£
+        # forward æˆåŠŸåæ‰èƒ½æäº¤è¿›åº¦ã€‚
+        # å¿…é¡»åœ¨ postprocess append ä¸‹ä¸€ä¸ª token å‰å®Œæˆã€‚
         for seq in seqs:
             seq.advance_computed_tokens(1)
 
@@ -258,7 +258,7 @@ class LLMEngine:
             == len(prefill_work)
         )
 
-        # ÏÈÎªËùÓĞ³É¹¦Ö´ĞĞµÄ chunk Ìá½»½ø¶È¡£
+        # å…ˆä¸ºæ‰€æœ‰æˆåŠŸæ‰§è¡Œçš„ chunk æäº¤è¿›åº¦ã€‚
         for work in prefill_work:
             seq = work.seq
 
@@ -287,14 +287,14 @@ class LLMEngine:
             sampled_results,
         ):
             if token_id is None:
-                # ÖĞ¼ä chunk ²»Ó¦Íê³ÉÕû¸ö prompt¡£
+                # ä¸­é—´ chunk æˆ– decode æŠ¢å åçš„ KV é‡æ”¾ä¸é‡‡æ ·ã€‚
                 assert (
-                    work.token_end
-                    < work.seq.num_prompt_tokens
+                    work.token_end < work.seq.num_prompt_tokens
+                    or work.seq.num_completion_tokens > 0
                 )
                 continue
 
-            # Ö»ÓĞ×îÖÕ chunk ²ÅÄÜ²úÉú²ÉÑù token¡£
+            # åªæœ‰æœ€ç»ˆ chunk æ‰èƒ½äº§ç”Ÿé‡‡æ · tokenã€‚
             assert (
                 work.token_end
                 == work.seq.num_prompt_tokens
@@ -307,7 +307,7 @@ class LLMEngine:
             final_seqs.append(work.seq)
             final_token_ids.append(token_id)
 
-        # È«²¿¶¼ÊÇÖĞ¼ä chunk Ê±£¬²»µ÷ÓÃ postprocess¡£
+        # å…¨éƒ¨éƒ½æ˜¯ä¸­é—´ chunk æ—¶ï¼Œä¸è°ƒç”¨ postprocessã€‚
         if not final_seqs:
             return [], []
 
@@ -317,6 +317,38 @@ class LLMEngine:
         )
 
     def step_with_event_batches(self):
+        if self.scheduler.enable_chunked_prefill:
+            # Complete graph-backed decode before admitting prefill, so
+            # finished decodes release KV blocks in this same step.
+            decode_seqs = (
+                self.scheduler.schedule_chunked_decode()
+            )
+
+            if decode_seqs:
+                events, outputs = self._execute_decode(
+                    decode_seqs
+                )
+                yield events, outputs, -len(decode_seqs)
+
+            prefill_work = (
+                self.scheduler.schedule_chunked_prefill(
+                    len(decode_seqs)
+                )
+            )
+
+            if prefill_work:
+                events, outputs = self._execute_prefill(
+                    prefill_work
+                )
+                yield (
+                    events,
+                    outputs,
+                    sum(work.num_tokens for work in prefill_work),
+                )
+
+            assert decode_seqs or prefill_work
+            return
+
         if self.enable_nvtx:
             torch.cuda.nvtx.range_push(
                 "scheduler.schedule"
@@ -335,9 +367,9 @@ class LLMEngine:
             or scheduler_output.prefill_work
         )
 
-        # Éú³ÉÆ÷ÔÚÕâÀïÖ´ĞĞ decode£¬È»ºóÔİÍ£¡£
-        # µ÷ÓÃ·½´¦ÀíÍê decode events ºó£¬²Å»á¼ÌĞø
-        # Ö´ĞĞºóÃæµÄ prefill micro-batch¡£
+        # ç”Ÿæˆå™¨åœ¨è¿™é‡Œæ‰§è¡Œ decodeï¼Œç„¶åæš‚åœã€‚
+        # è°ƒç”¨æ–¹å¤„ç†å®Œ decode events åï¼Œæ‰ä¼šç»§ç»­
+        # æ‰§è¡Œåé¢çš„ prefill micro-batchã€‚
         if scheduler_output.decode_seqs:
             events, outputs = (
                 self._execute_decode(
@@ -382,9 +414,9 @@ class LLMEngine:
             else:
                 num_decode_tokens += -num_tokens
 
-        # mixed step ÈÔÑØÓÃÔ­À´µÄÏÔÊ¾ÓïÒå£º
-        # Ö»ÒªÖ´ĞĞÁË prefill£¬¾Í·µ»Ø prefill token Êı£»
-        # ·ñÔò·µ»Ø¸ºµÄ decode token Êı¡£
+        # mixed step ä»æ²¿ç”¨åŸæ¥çš„æ˜¾ç¤ºè¯­ä¹‰ï¼š
+        # åªè¦æ‰§è¡Œäº† prefillï¼Œå°±è¿”å› prefill token æ•°ï¼›
+        # å¦åˆ™è¿”å›è´Ÿçš„ decode token æ•°ã€‚
         if num_prefill_tokens > 0:
             reported_num_tokens = (
                 num_prefill_tokens
