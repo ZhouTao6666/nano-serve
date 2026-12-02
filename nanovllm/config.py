@@ -14,6 +14,7 @@ class Config:
     enforce_eager: bool = False
     enable_nvtx: bool = False
     enable_chunked_prefill: bool = False
+    chunked_prefill_version: str = "v2"
     prefill_chunk_size: int = 256
     hf_config: AutoConfig | None = None
     eos: int = -1
@@ -21,6 +22,7 @@ class Config:
     num_kvcache_blocks: int = -1
 
     def __post_init__(self):
+        assert self.chunked_prefill_version in ("v2", "v3")
         assert self.prefill_chunk_size > 0
         assert os.path.isdir(self.model)
         assert self.kvcache_block_size % 256 == 0

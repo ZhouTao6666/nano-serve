@@ -56,6 +56,42 @@ class BlockManager:
     def can_allocate(self, seq: Sequence) -> bool:
         return len(self.free_block_ids) >= seq.num_blocks
 
+    def acquire_computed_prefix(self, seq: Sequence) -> None:
+        """Pin only published full blocks; leave the final replay token uncached."""
+        assert not seq.block_table and seq.num_computed_tokens == 0
+        prefix = -1
+        for index in range((seq.replay_target - 1) // self.block_size):
+            tokens = seq.block(index)
+            h = self.compute_hash(tokens, prefix)
+            block_id = self.hash_to_block_id.get(h, -1)
+            if block_id == -1:
+                break
+            block = self.blocks[block_id]
+            if block.hash != h or block.token_ids != tokens:
+                break
+            if block.ref_count:
+                block.ref_count += 1
+            else:
+                block = self._allocate_block(block_id)
+                block.update(h, tokens)
+            seq.block_table.append(block_id)
+            seq.num_cached_tokens += self.block_size
+            prefix = h
+        seq.num_computed_tokens = seq.num_cached_tokens
+
+    def reserve_through(self, seq: Sequence, token_end: int) -> bool:
+        """Allocate only missing blocks through this step's end, atomically."""
+        assert 0 < token_end <= len(seq)
+        required = (token_end + self.block_size - 1) // self.block_size
+        missing = max(0, required - len(seq.block_table))
+        if missing > len(self.free_block_ids):
+            return False
+        for _ in range(missing):
+            block_id = self.free_block_ids[0]
+            self._allocate_block(block_id)
+            seq.block_table.append(block_id)
+        return True
+
     def allocate(
         self,
         seq: Sequence,

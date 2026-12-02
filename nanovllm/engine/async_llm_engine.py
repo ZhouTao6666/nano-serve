@@ -406,7 +406,7 @@ class AsyncLLMEngine:
                 event.seq_id
             )
 
-            # ÇëÇó¿ÉÄÜÒÑ¾­±»È¡Ïû¡£
+            # è¯·æ±‚å¯èƒ½å·²ç»è¢«å–æ¶ˆã€‚
             if stream_state is None:
                 continue
 
@@ -554,6 +554,9 @@ class AsyncLLMEngine:
 
                 "enable_chunked_prefill": (
                     scheduler.enable_chunked_prefill
+                ),
+                "chunked_prefill_version": (
+                    "v3" if getattr(scheduler, "mixed_execution", False) else "v2"
                 ),
                 "prefill_chunk_size": (
                     scheduler.prefill_chunk_size

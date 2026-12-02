@@ -52,7 +52,11 @@ class LLMEngine:
         self.model_runner = ModelRunner(config, 0, self.events)
         self.tokenizer = AutoTokenizer.from_pretrained(config.model, use_fast=True)
         config.eos = self.tokenizer.eos_token_id
-        self.scheduler = Scheduler(config)
+        if config.enable_chunked_prefill and config.chunked_prefill_version == "v3":
+            from nanovllm.engine.mixed_scheduler import MixedScheduler
+            self.scheduler = MixedScheduler(config)
+        else:
+            self.scheduler = Scheduler(config)
         atexit.register(self.exit)
 
     def exit(self):
@@ -317,6 +321,31 @@ class LLMEngine:
         )
 
     def step_with_event_batches(self):
+        if getattr(self.scheduler, "mixed_execution", False):
+            plan = self.scheduler.schedule()
+            if not plan.prefill_work:
+                # Preserve specialized CUDA Graph decode when there is no
+                # prefill to mix. Mixed/prefill batches use one eager forward.
+                events, outputs = self._execute_decode(plan.decode_seqs)
+                yield events, outputs, -len(plan.decode_seqs)
+                return
+            work = [PrefillWork(seq, seq.num_computed_tokens, len(seq))
+                    for seq in plan.decode_seqs] + plan.prefill_work
+            results = self._run_model_micro_batch(
+                "run_mixed", work, f"model.mixed:tokens={plan.num_scheduled_tokens}",
+            )
+            assert results is not None and len(results) == len(work)
+            sampled_seqs, token_ids = [], []
+            for item, token_id in zip(work, results):
+                assert item.seq.num_computed_tokens == item.token_start
+                item.seq.advance_computed_tokens(item.num_tokens)
+                self.scheduler.block_manager.publish_computed_blocks(item.seq)
+                if token_id is not None:
+                    sampled_seqs.append(item.seq)
+                    token_ids.append(token_id)
+            events, outputs = self._postprocess_batch(sampled_seqs, token_ids)
+            yield events, outputs, plan.num_scheduled_tokens
+            return
         if self.scheduler.enable_chunked_prefill:
             # Complete graph-backed decode before admitting prefill, so
             # finished decodes release KV blocks in this same step.

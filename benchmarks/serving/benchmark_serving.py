@@ -8,6 +8,7 @@ from benchmarks.serving.client import RequestResult
 from benchmarks.serving.client import send_request
 from benchmarks.serving.workloads import RequestSpec
 from benchmarks.serving.workloads import build_workload
+from benchmarks.serving.workloads import load_request_manifest
 from benchmarks.serving.workloads import run_fixed_concurrency
 from benchmarks.serving.workloads import run_poisson
 from benchmarks.serving.workloads import run_scheduled
@@ -206,6 +207,16 @@ async def main_async(
         use_fast=True,
     )
 
+    manifest_metadata = None
+    if args.request_manifest:
+        if args.mode == "single":
+            raise ValueError("--request-manifest cannot be used in single mode")
+        specs, manifest_metadata = load_request_manifest(
+            args.request_manifest, args.max_model_len, len(tokenizer),
+        )
+        print(f"Loaded {len(specs)} fixed requests; manifest SHA256: "
+              f"{manifest_metadata['sha256']}")
+
     repo_root = Path(__file__).resolve().parents[2]
 
     metrics_samples: list[dict[str, Any]] = []
@@ -259,7 +270,8 @@ async def main_async(
                 ]
 
             else:
-                specs = build_workload(
+                if manifest_metadata is None:
+                    specs = build_workload(
                     workload=args.workload,
                     num_requests=args.num_requests,
                     seed=args.seed,
@@ -268,7 +280,7 @@ async def main_async(
                         tokenizer.all_special_ids
                     ),
                     max_model_len=args.max_model_len,
-                )
+                    )
 
                 workload_input_lengths = [
                     spec.input_tokens
@@ -346,7 +358,7 @@ async def main_async(
             f"fixed-concurrency-{args.concurrency}"
         )
     elif args.mode == "scheduled":
-        run_label = "scheduled-hol-blocking"
+        run_label = "scheduled-manifest" if manifest_metadata else "scheduled-hol-blocking"
     else:
         run_label = "single"
 
@@ -373,7 +385,8 @@ async def main_async(
             "metrics_url": args.metrics_url,
             "model": args.model,
             "mode": args.mode,
-            "workload": args.workload,
+            "workload": "manifest" if manifest_metadata else args.workload,
+            "request_manifest": manifest_metadata,
             "num_requests": (
                 1
                 if args.mode == "single"
@@ -410,6 +423,7 @@ async def main_async(
         },
         "server": {
             "startup_args": args.server_args,
+            "chunked_prefill_version": server_metrics.get("chunked_prefill_version"),
             "enable_chunked_prefill": (
                 server_metrics.get(
                     "enable_chunked_prefill"
@@ -471,6 +485,11 @@ def main() -> None:
             "hol_blocking",
         ],
         default="chat",
+    )
+    parser.add_argument(
+        "--request-manifest",
+        help=("JSONL frozen token-ID requests. Uses every row in file order; "
+              "overrides --workload and --num-requests. No resampling or truncation."),
     )
     parser.add_argument(
         "--num-requests",
@@ -556,13 +575,16 @@ def main() -> None:
     if args.max_tokens <= 0:
         parser.error("--max-tokens must be greater than 0")
 
-    if args.workload == "hol_blocking":
+    if args.request_manifest and args.mode == "single":
+        parser.error("--request-manifest requires a non-single mode")
+
+    if not args.request_manifest and args.workload == "hol_blocking":
         if args.mode != "scheduled":
             parser.error(
                 "hol_blocking must use --mode scheduled"
             )
 
-    if args.mode == "scheduled":
+    if not args.request_manifest and args.mode == "scheduled":
         if args.workload != "hol_blocking":
             parser.error(
                 "scheduled mode currently requires "

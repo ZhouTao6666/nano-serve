@@ -1,5 +1,9 @@
 import asyncio
 import random
+import hashlib
+import json
+import math
+from pathlib import Path
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from time import perf_counter
@@ -26,6 +30,54 @@ class RequestSpec:
     # Planned submission time relative to the benchmark start.
     # Primarily used by the hol_blocking workload.
     scheduled_offset: float = 0.0
+
+
+def load_request_manifest(path, max_model_len: int, vocab_size: int):
+    """Load all frozen requests in file order, without sampling or truncation."""
+    path = Path(path).expanduser().resolve()
+    raw = path.read_bytes()
+    specs = []
+    sources = []
+    # Split on LF only: prompt_text can contain Unicode line separators.
+    for line_number, line in enumerate(raw.decode("utf-8").split("\n"), 1):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+            if not isinstance(row, dict):
+                raise ValueError("expected an object")
+            index = row["request_index"]
+            if type(index) is not int or index != len(specs):
+                raise ValueError("request_index must be consecutive from zero")
+            prompt = row["prompt"]
+            if not isinstance(prompt, list) or not prompt:
+                raise ValueError("prompt must be a nonempty token ID list")
+            if any(type(t) is not int or not 0 <= t < vocab_size for t in prompt):
+                raise ValueError("prompt contains an invalid token ID")
+            inputs, outputs = row["input_tokens"], row["output_tokens"]
+            if type(inputs) is not int or type(outputs) is not int:
+                raise ValueError("token lengths must be integers")
+            if inputs != len(prompt):
+                raise ValueError("input_tokens does not match prompt length")
+            validate_lengths(inputs, outputs, max_model_len)
+            if "total_tokens" in row and row["total_tokens"] != inputs + outputs:
+                raise ValueError("total_tokens does not match input + output")
+            offset = row.get("scheduled_offset", 0.0)
+            if type(offset) not in (int, float) or not math.isfinite(offset) or offset < 0:
+                raise ValueError("scheduled_offset must be finite and nonnegative")
+            specs.append(RequestSpec(index, prompt, inputs, outputs, float(offset)))
+            sources.append({"request_index": index,
+                            "source_index": row.get("source_index"),
+                            "source_id": row.get("source_id")})
+        except (ValueError, KeyError, TypeError) as exc:
+            raise ValueError(f"{path}: line {line_number}: {exc}") from exc
+    if not specs:
+        raise ValueError(f"{path}: manifest contains no requests")
+    return specs, {
+        "path": str(path), "sha256": hashlib.sha256(raw).hexdigest(),
+        "num_requests": len(specs), "sources": sources,
+        "policy": "all rows in file order; exact token IDs; no resampling or truncation",
+    }
 
 
 def make_token_prompt(

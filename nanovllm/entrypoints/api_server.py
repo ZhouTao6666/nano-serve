@@ -322,6 +322,10 @@ def main():
         ),
     )
 
+    parser.add_argument(
+        "--chunked-prefill-version", choices=["v2", "v3"], default="v2",
+        help="v2: split graph decode/eager prefill; v3: mixed eager + incremental KV",
+    )
     args = parser.parse_args()
 
     if args.prefill_chunk_size <= 0:
@@ -346,6 +350,7 @@ def main():
             args.enable_chunked_prefill
         ),
         prefill_chunk_size=args.prefill_chunk_size,
+        chunked_prefill_version=args.chunked_prefill_version,
         tensor_parallel_size=1,
     )
 

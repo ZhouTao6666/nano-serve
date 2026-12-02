@@ -172,7 +172,7 @@ class ModelRunner:
                 0
                 <= token_start
                 < token_end
-                <= seq.replay_target
+                <= len(seq)
             )
 
             input_ids.extend(
@@ -345,6 +345,7 @@ class ModelRunner:
     def run_prefill(
         self,
         prefill_work: list[PrefillWork],
+        sample_decodes: bool = False,
     ) -> list[int | None] | None:
         input_ids, positions = (
             self.prepare_prefill(
@@ -375,8 +376,11 @@ class ModelRunner:
             for index, work
             in enumerate(prefill_work)
             if (
-                work.seq.num_completion_tokens == 0
-                and work.token_end == work.seq.num_prompt_tokens
+                (work.seq.num_completion_tokens == 0
+                 and work.token_end == work.seq.num_prompt_tokens)
+                or (sample_decodes and work.seq.num_completion_tokens > 0
+                    and work.token_start == len(work.seq) - 1
+                    and work.token_end == len(work.seq))
             )
         ]
 
@@ -415,6 +419,11 @@ class ModelRunner:
 
         reset_context()
         return results
+
+    def run_mixed(self, work: list[PrefillWork]):
+        # One varlen forward for decode tokens and prefill chunks together.
+        # Replay and intermediate chunks do not sample or emit tokens.
+        return self.run_prefill(work, sample_decodes=True)
 
     def run_decode(
         self,
