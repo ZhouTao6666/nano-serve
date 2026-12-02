@@ -32,11 +32,14 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--contexts", type=int, nargs="+", default=[2048, 4096, 8192])
     parser.add_argument("--versions", nargs="+", choices=["v3", "off"], default=["v3", "off"])
+    parser.add_argument("--server-root", type=Path,
+                        help="Repository used to start the server and benchmark client")
     parser.add_argument("--port", type=int, default=8013)
     args = parser.parse_args()
-    root = Path(__file__).resolve().parents[2]
+    root = args.server_root.resolve() if args.server_root else Path(__file__).resolve().parents[2]
     args.output = args.output.resolve()
     args.output.mkdir(parents=True, exist_ok=False)
+    (args.output / "server_root.txt").write_text(str(root) + "\n")
     model = "/home/zhouziye/huggingface/Qwen3-0.6B"
     source_hashes = {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
                      for p in (root / "nanovllm").rglob("*.py")}
