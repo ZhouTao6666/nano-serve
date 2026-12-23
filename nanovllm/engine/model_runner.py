@@ -1,3 +1,4 @@
+import os
 import pickle
 import torch
 import torch.distributed as dist
@@ -34,16 +35,24 @@ class ModelRunner:
         self.rank = rank
         self.event = event
 
-        dist.init_process_group("nccl", "tcp://localhost:2333", world_size=self.world_size, rank=rank)
+        print(f"[rank {rank}] initializing distributed group", flush=True)
+        port = int(os.environ.get("NANOSERVE_DIST_PORT", "2333"))
+        dist.init_process_group("nccl", f"tcp://localhost:{port}", world_size=self.world_size, rank=rank)
         torch.cuda.set_device(rank)
         default_dtype = torch.get_default_dtype()
         torch.set_default_dtype(hf_config.torch_dtype)
         torch.set_default_device("cuda")
+        print(f"[rank {rank}] constructing {hf_config.model_type} on device {rank}", flush=True)
+        if hf_config.model_type == "qwen3_moe":
+            print(f"[rank {rank}] MoE backend: {hf_config.moe_backend}", flush=True)
         self.model = Qwen3ForCausalLM(hf_config)
+        print(f"[rank {rank}] loading weights from {config.model}", flush=True)
         load_model(self.model, config.model)
         self.sampler = Sampler()
+        print(f"[rank {rank}] weights loaded, warming up", flush=True)
         self.warmup_model()
         self.allocate_kv_cache()
+        print(f"[rank {rank}] ready, KV blocks={config.num_kvcache_blocks}", flush=True)
         if not self.enforce_eager:
             self.capture_cudagraph()
         torch.set_default_device("cpu")
@@ -51,11 +60,11 @@ class ModelRunner:
 
         if self.world_size > 1:
             if rank == 0:
-                self.shm = SharedMemory(name="nanovllm", create=True, size=2**20)
+                self.shm = SharedMemory(name=config.ipc_name, create=True, size=2**20)
                 dist.barrier()
             else:
                 dist.barrier()
-                self.shm = SharedMemory(name="nanovllm")
+                self.shm = SharedMemory(name=config.ipc_name)
                 self.loop()
 
     def exit(self):
@@ -175,9 +184,11 @@ class ModelRunner:
                 <= len(seq)
             )
 
-            input_ids.extend(
-                seq[token_start:token_end]
-            )
+            if token_start == len(seq) - 1:
+                # Decode workers receive only the last token over shared memory.
+                input_ids.append(seq.last_token)
+            else:
+                input_ids.extend(seq[token_start:token_end])
 
             positions.extend(
                 range(token_start, token_end)
@@ -505,7 +516,7 @@ class ModelRunner:
         max_num_blocks = (config.max_model_len + self.block_size - 1) // self.block_size
         input_ids = torch.zeros(max_bs, dtype=torch.int64)
         positions = torch.zeros(max_bs, dtype=torch.int64)
-        slot_mapping = torch.zeros(max_bs, dtype=torch.int32)
+        slot_mapping = torch.full((max_bs,), -1, dtype=torch.int32)
         context_lens = torch.zeros(max_bs, dtype=torch.int32)
         block_tables = torch.zeros(max_bs, max_num_blocks, dtype=torch.int32)
         outputs = torch.zeros(max_bs, hf_config.hidden_size)
@@ -513,6 +524,7 @@ class ModelRunner:
         self.graphs = {}
         self.graph_pool = None
 
+        print(f"[rank {self.rank}] capturing decode graphs: {self.graph_bs}", flush=True)
         for bs in reversed(self.graph_bs):
             graph = torch.cuda.CUDAGraph()
             set_context(False, slot_mapping=slot_mapping[:bs], context_lens=context_lens[:bs], block_tables=block_tables[:bs])
@@ -525,6 +537,7 @@ class ModelRunner:
             torch.cuda.synchronize()
             reset_context()
 
+        print(f"[rank {self.rank}] decode graphs ready", flush=True)
         self.graph_vars = dict(
             input_ids=input_ids,
             positions=positions,

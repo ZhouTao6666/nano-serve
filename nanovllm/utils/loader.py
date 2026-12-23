@@ -11,9 +11,20 @@ def default_weight_loader(param: nn.Parameter, loaded_weight: torch.Tensor):
 
 def load_model(model: nn.Module, path: str):
     packed_modules_mapping = getattr(model, "packed_modules_mapping", {})
-    for file in glob(os.path.join(path, "*.safetensors")):
+    files = sorted(glob(os.path.join(path, "*.safetensors")))
+    for index, file in enumerate(files, 1):
+        print(f"[rank {torch.distributed.get_rank()}] weight shard {index}/{len(files)} {os.path.basename(file)}", flush=True)
         with safe_open(file, "pt", "cpu") as f:
             for weight_name in f.keys():
+                if ".experts." in weight_name:
+                    prefix, suffix = weight_name.split(".experts.", 1)
+                    experts = model.get_submodule(prefix + ".experts")
+                    if hasattr(experts, "load_expert_weight"):
+                        expert_id, projection, name = suffix.split(".")
+                        if name != "weight":
+                            raise ValueError(f"Unexpected expert parameter {weight_name}")
+                        experts.load_expert_weight(int(expert_id), projection, f.get_tensor(weight_name))
+                        continue
                 for k in packed_modules_mapping:
                     if k in weight_name:
                         v, shard_id = packed_modules_mapping[k]
