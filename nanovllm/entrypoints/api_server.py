@@ -1,5 +1,6 @@
 import argparse
 import json
+import os
 import time
 from contextlib import asynccontextmanager
 
@@ -326,6 +327,13 @@ def main():
         "--chunked-prefill-version", choices=["v2", "v3"], default="v2",
         help="v2: split graph decode/eager prefill; v3: mixed eager + incremental KV",
     )
+    parser.add_argument(
+        "--moe-backend", choices=("eager", "fused", "fused-host"),
+        default=os.environ.get("NANOSERVE_MOE_BACKEND", "eager"),
+        help="Qwen3 MoE expert implementation (default: eager)",
+    )
+    parser.add_argument("--enable-expert-parallel", action="store_true")
+    parser.add_argument("--tensor-parallel-size", type=int, default=1)
     args = parser.parse_args()
 
     if args.prefill_chunk_size <= 0:
@@ -345,13 +353,15 @@ def main():
         max_num_seqs=args.max_num_seqs,
         num_kvcache_blocks=args.num_kv_cache_blocks,
         enforce_eager=args.enforce_eager,
+        moe_backend=args.moe_backend,
+        enable_expert_parallel=args.enable_expert_parallel,
         enable_nvtx=args.enable_nvtx,
         enable_chunked_prefill=(
             args.enable_chunked_prefill
         ),
         prefill_chunk_size=args.prefill_chunk_size,
         chunked_prefill_version=args.chunked_prefill_version,
-        tensor_parallel_size=1,
+        tensor_parallel_size=args.tensor_parallel_size,
     )
 
     uvicorn.run(

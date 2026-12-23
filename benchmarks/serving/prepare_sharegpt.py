@@ -69,6 +69,13 @@ def write_json(path, data):
         stream.write("\n")
 
 
+def file_sha256(stream):
+    digest = hashlib.sha256()
+    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset", type=Path, required=True)
@@ -110,13 +117,13 @@ def main():
             print(f"Tokenized {len(rows)} valid pairs", flush=True)
 
     with args.dataset.open("rb") as stream:
-        source_hash = hashlib.file_digest(stream, "sha256").hexdigest()
+        source_hash = file_sha256(stream)
     tokenizer_hashes = {}
     for name in ("tokenizer.json", "tokenizer_config.json", "special_tokens_map.json"):
         path = args.model / name
         if path.exists():
             with path.open("rb") as stream:
-                tokenizer_hashes[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+                tokenizer_hashes[name] = file_sha256(stream)
     report = {
         "dataset": str(args.dataset.resolve()), "dataset_sha256": source_hash,
         "model": str(args.model.resolve()), "tokenizer_sha256": tokenizer_hashes,
@@ -147,7 +154,7 @@ def main():
                 }
                 stream.write(json.dumps(item, ensure_ascii=False) + "\n")
         with (args.output_dir / filename).open("rb") as stream:
-            manifest_hash = hashlib.file_digest(stream, "sha256").hexdigest()
+            manifest_hash = file_sha256(stream)
         report["limits"][str(limit)] = {
             "eligible": len(eligible),
             "retention_percent_valid": 100 * len(eligible) / len(rows) if rows else 0,
