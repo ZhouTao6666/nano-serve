@@ -1,5 +1,6 @@
 import json
-from collections.abc import Callable
+import re
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from time import perf_counter
 from typing import Any
@@ -104,6 +105,22 @@ class RequestResult:
         ]
 
 
+async def iter_sse_lines(response: httpx.Response) -> AsyncIterator[str]:
+    # SSE framing uses CR/LF. Unicode separators inside JSON strings are data.
+    pending = ""
+    async for chunk in response.aiter_text():
+        pending += chunk
+        # Hold a trailing CR in case its LF arrives in the next network chunk.
+        trailing_cr = "\r" if pending.endswith("\r") else ""
+        text = pending[:-1] if trailing_cr else pending
+        lines = re.split(r"\r\n|[\r\n]", text)
+        pending = lines.pop() + trailing_cr
+        for line in lines:
+            yield line
+    if pending:
+        yield pending.removesuffix("\r")
+
+
 async def send_request(
     client: httpx.AsyncClient,
     url: str,
@@ -151,7 +168,7 @@ async def send_request(
             # Raise for HTTP errors such as 400 or 500.
             response.raise_for_status()
 
-            async for line in response.aiter_lines():
+            async for line in iter_sse_lines(response):
                 # Ignore blank and non-data SSE lines.
                 if not line.startswith("data: "):
                     continue
