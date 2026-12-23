@@ -196,3 +196,17 @@ cython_debug/
 
 # Generated serving benchmark results
 benchmarks/results/serving/
+# Local DCU environment and compilation caches
+.dcu/
+
+# Local weights, datasets, frozen prompts and scheduler output
+/models/
+/datasets/
+*.safetensors
+*.sif
+ShareGPT*.json
+requests_*_seed*.jsonl
+all_lengths.jsonl
+slurm-*.out
+nano-serve-*.out
+nano-serve-*.err
